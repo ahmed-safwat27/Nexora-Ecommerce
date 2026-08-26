@@ -1,0 +1,4 @@
+import { cn } from "@/lib/utils";
+type Props = { value: string; compareAt?: string | null; prefix?: string; currency?: string; className?: string };
+const money = (value: string, currency: string) => { const number = Number(value); return new Intl.NumberFormat("en-EG", { style: "currency", currency }).format(Number.isFinite(number) ? number : 0); };
+export default function ProductPrice({ value, compareAt, prefix, currency = "EGP", className }: Props) { const compare = compareAt && Number(compareAt) > Number(value) ? compareAt : null; return <span className={cn("inline-flex flex-wrap items-baseline gap-2 tabular-nums", className)}>{prefix ? <span className="text-xs font-medium text-muted-foreground">{prefix}</span> : null}<span className="font-semibold">{money(value, currency)}</span>{compare ? <span className="text-sm text-muted-foreground line-through" aria-label={`Previously ${money(compare, currency)}`}>{money(compare, currency)}</span> : null}</span>; }

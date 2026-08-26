@@ -1,0 +1,474 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Product {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name             String
+  slug             String        @unique
+  shortDescription String?
+  status           ProductStatus @default(DRAFT)
+  categoryId       String        @db.Uuid
+  brand            String
+  description      String
+  price            Decimal       @default(0.00) @db.Decimal(10, 2)
+  compareAtPrice   Decimal?      @db.Decimal(10, 2)
+  rating           Decimal       @default(0.0) @db.Decimal(2, 1)
+  numReviews       Int           @default(0)
+  isFeatured       Boolean       @default(false)
+  banner           String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  category      Category         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  productImages ProductImage[]
+  variants      ProductVariant[]
+
+  @@index([status, createdAt])
+  @@index([categoryId, status])
+}
+
+enum CatalogStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum VariantStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+model Category {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String
+  slug        String        @unique
+  description String?
+  status      CatalogStatus @default(ACTIVE)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  products    Product[]
+
+  @@index([status, name])
+}
+
+model ProductImage {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId String   @db.Uuid
+  url       String
+  altText   String?
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, position])
+  @@index([productId])
+}
+
+model ProductVariant {
+  id                    String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId             String                 @db.Uuid
+  sku                   String                 @unique
+  name                  String
+  size                  String?
+  color                 String?
+  price                 Decimal                @db.Decimal(10, 2)
+  compareAtPrice        Decimal?               @db.Decimal(10, 2)
+  stock                 Int                    @default(0)
+  status                VariantStatus          @default(ACTIVE)
+  isDefault             Boolean                @default(false)
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+  product               Product                @relation(fields: [productId], references: [id], onDelete: Cascade)
+  inventoryTransactions InventoryTransaction[]
+
+  @@index([productId, status])
+  @@index([productId, isDefault])
+  @@index([status, stock])
+}
+
+model User {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name           String?   @default("NO_NAME")
+  email          String    @unique(map: "user_email_idx")
+  emailVerified  DateTime?
+  password       String?
+  role           String    @default("USER")
+  image          String?
+  address        Json?     @db.Json
+  paymentMethods String?
+  createdAt      DateTime  @default(now()) @db.Timestamp(6)
+  updatedAt      DateTime  @updatedAt
+
+  account               Account[]
+  session               Session[]
+  carts                 Cart[]
+  orders                Order[]
+  inventoryTransactions InventoryTransaction[] @relation("InventoryActor")
+  adminAuditEvents      AdminAuditEvent[]      @relation("AdminAuditActor")
+  notifications         Notification[]         @relation("NotificationRecipient")
+  supportConversation   SupportConversation?    @relation("SupportConversationCustomer")
+  supportMessages       SupportMessage[]        @relation("SupportMessageSender")
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  AUTHORIZED
+  PAID
+  FAILED
+  CANCELLED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum PaymentMethod {
+  COD
+  ONLINE
+}
+
+enum PaymentProvider {
+  COD
+  STRIPE
+  PAYMOB
+}
+
+enum ShippingMethod {
+  STANDARD
+}
+
+enum DiscountType {
+  PERCENTAGE
+  FIXED
+}
+
+enum InventoryReason {
+  RESTOCK
+  DAMAGE
+  CORRECTION
+  RETURN
+  MANUAL_ADJUSTMENT
+}
+
+model Account {
+  userId            String  @db.Uuid
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  createdAt DateTime @default(now()) @db.Timestamp(6)
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([provider, providerAccountId])
+}
+
+model Session {
+  sessionToken String   @id
+  userId       String   @db.Uuid
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@id([identifier, token])
+}
+
+model Cart {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String?  @db.Uuid
+  sessionCartId String
+  items         Json[]   @default([]) @db.Json
+  itemsPrice    Decimal  @db.Decimal(12, 2)
+  totalPrice    Decimal  @db.Decimal(12, 2)
+  shippingPrice Decimal  @db.Decimal(12, 2)
+  taxPrice      Decimal  @db.Decimal(12, 2)
+  discountPrice Decimal  @default(0.00) @db.Decimal(12, 2)
+  currency      String   @default("EGP") @db.VarChar(3)
+  couponCode    String?
+  version       Int      @default(0)
+  createdAt     DateTime @default(now()) @db.Timestamp(6)
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId], map: "cart_user_id_key")
+  @@unique([sessionCartId], map: "cart_session_cart_id_key")
+}
+
+model Order {
+  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderNumber     String         @unique
+  checkoutKey     String
+  userId          String         @db.Uuid
+  shippingAddress Json           @db.Json
+  paymentMethod   PaymentMethod  @default(COD)
+  shippingMethod  ShippingMethod @default(STANDARD)
+  currency        String         @default("EGP") @db.VarChar(3)
+  subtotal        Decimal        @db.Decimal(12, 2)
+  discountPrice   Decimal        @default(0.00) @db.Decimal(12, 2)
+  shippingPrice   Decimal        @db.Decimal(12, 2)
+  taxPrice        Decimal        @db.Decimal(12, 2)
+  totalPrice      Decimal        @db.Decimal(12, 2)
+  couponCode      String?
+  status          OrderStatus    @default(PENDING)
+  deliveredAt     DateTime?
+  cancelledAt     DateTime?
+  createdAt       DateTime       @default(now()) @db.Timestamp(6)
+  updatedAt       DateTime       @updatedAt
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  items         OrderItem[]
+  payments      Payment[]
+  notifications Notification[]
+
+  @@unique([userId, checkoutKey])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([currency, status, createdAt])
+}
+
+model OrderItem {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId      String  @db.Uuid
+  productId    String  @db.Uuid
+  categoryId   String  @db.Uuid
+  categoryName String
+  variantId    String  @db.Uuid
+  sku          String
+  productName  String
+  variantName  String
+  slug         String
+  image        String
+  unitPrice    Decimal @db.Decimal(12, 2)
+  quantity     Int
+  lineTotal    Decimal @db.Decimal(12, 2)
+  order        Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([productId, variantId])
+  @@index([categoryId])
+}
+
+model Payment {
+  id                  String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId             String          @db.Uuid
+  provider            PaymentProvider
+  method              PaymentMethod
+  status              PaymentStatus   @default(PENDING)
+  amount              Decimal         @db.Decimal(12, 2)
+  currency            String          @db.VarChar(3)
+  providerPaymentId   String?         @unique
+  idempotencyKey      String
+  checkoutUrl         String?
+  initiationStartedAt DateTime?
+  failureReason       String?
+  paidAt              DateTime?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+  order               Order           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  events              PaymentEvent[]
+
+  @@unique([orderId, idempotencyKey])
+  @@index([orderId, createdAt])
+  @@index([provider, status, createdAt])
+  @@index([status, createdAt])
+  @@index([currency, status, createdAt])
+}
+
+model PaymentEvent {
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  paymentId       String          @db.Uuid
+  provider        PaymentProvider
+  providerEventId String
+  eventType       String
+  processedAt     DateTime        @default(now())
+  payment         Payment         @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerEventId])
+  @@index([paymentId])
+}
+
+model Coupon {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code            String       @unique
+  type            DiscountType
+  value           Decimal      @db.Decimal(12, 2)
+  minimumSubtotal Decimal      @default(0.00) @db.Decimal(12, 2)
+  startsAt        DateTime?
+  expiresAt       DateTime?
+  usageLimit      Int?
+  usedCount       Int          @default(0)
+  isActive        Boolean      @default(true)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@index([isActive, startsAt, expiresAt])
+}
+
+model InventoryTransaction {
+  id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  variantId   String          @db.Uuid
+  actorId     String          @db.Uuid
+  adjustment  Int
+  stockBefore Int
+  stockAfter  Int
+  reason      InventoryReason
+  note        String?
+  createdAt   DateTime        @default(now())
+  variant     ProductVariant  @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  actor       User            @relation("InventoryActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([variantId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+model AdminAuditEvent {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  actorId      String   @db.Uuid
+  action       String
+  resourceType String
+  resourceId   String
+  metadata     Json?    @db.Json
+  createdAt    DateTime @default(now())
+  actor        User     @relation("AdminAuditActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([resourceType, resourceId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+// Phase 7: Admin new-order notifications. Kept intentionally minimal — one
+// notification type today (NEW_ORDER), one row per (Admin, Order, type).
+// The unique constraint below is the idempotency guard: repeated checkout
+// retries, retried transactions, and repeated polling can never create a
+// second notification for the same admin/order/type combination.
+enum NotificationType {
+  NEW_ORDER
+}
+
+model Notification {
+  id        String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String           @db.Uuid
+  orderId   String           @db.Uuid
+  type      NotificationType
+  title     String
+  message   String
+  isRead    Boolean          @default(false)
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  user  User  @relation("NotificationRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  // Duplicate-prevention rule: Admin + Order + Notification Type.
+  @@unique([userId, orderId, type])
+  // Unread notifications per Admin (bell badge/list), most-recent first.
+  @@index([userId, isRead, createdAt])
+  // Recent notifications per Admin regardless of read state.
+  @@index([userId, createdAt])
+  // Related-order lookup (e.g. cascading cleanup, admin order view).
+  @@index([orderId])
+}
+
+// Phase 8: Customer <-> Admin support messaging.
+//
+// One conversation per customer (`customerId` is unique) — the smallest
+// model that satisfies "create or continue a conversation". A closed
+// conversation is reopened in place (status flips back to OPEN) rather than
+// spawning a second row, so history always lives in a single thread per
+// customer and admin conversation lookups never have to fan out across
+// several rows for the same customer.
+//
+// `customerUnreadCount` / `adminUnreadCount` are maintained by the actions
+// in lib/actions/support.actions.ts (incremented when a message is sent,
+// zeroed when the corresponding side marks the conversation read) so the
+// admin conversation list and customer badge can render counts without an
+// aggregate query over SupportMessage on every page view.
+enum SupportConversationStatus {
+  OPEN
+  CLOSED
+}
+
+enum SupportSenderRole {
+  CUSTOMER
+  ADMIN
+}
+
+model SupportConversation {
+  id                  String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  customerId          String                    @unique @db.Uuid
+  status              SupportConversationStatus @default(OPEN)
+  lastMessageAt       DateTime                  @default(now())
+  lastMessagePreview  String?
+  // Messages from ADMIN not yet read by the customer.
+  customerUnreadCount Int                       @default(0)
+  // Messages from CUSTOMER not yet read by any admin.
+  adminUnreadCount    Int                       @default(0)
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+
+  customer User             @relation("SupportConversationCustomer", fields: [customerId], references: [id], onDelete: Cascade)
+  messages SupportMessage[]
+
+  // Admin conversation list: recent conversations, optionally filtered by status.
+  @@index([status, lastMessageAt])
+  // Admin "needs reply" view: unread-first ordering.
+  @@index([adminUnreadCount, lastMessageAt])
+}
+
+model SupportMessage {
+  id             String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  conversationId String            @db.Uuid
+  senderId       String            @db.Uuid
+  // Captured at send time (not derived from the sender's current role) so
+  // conversation history stays stable even if a user's role changes later.
+  senderRole     SupportSenderRole
+  content        String            @db.VarChar(2000)
+  readAt         DateTime?
+  createdAt      DateTime          @default(now())
+
+  conversation SupportConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  // Restrict (not Cascade): mirrors AdminAuditEvent/InventoryTransaction —
+  // deleting a user who has sent support messages elsewhere must not be
+  // possible. A customer's own messages are still removed when their
+  // conversation cascades on user deletion above.
+  sender       User                @relation("SupportMessageSender", fields: [senderId], references: [id], onDelete: Restrict)
+
+  // Conversation timeline, newest/oldest paging.
+  @@index([conversationId, createdAt])
+  // Unread-by-recipient lookups scoped to one conversation and one sender side.
+  @@index([conversationId, senderRole, readAt])
+}
