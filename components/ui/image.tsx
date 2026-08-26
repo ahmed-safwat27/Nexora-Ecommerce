@@ -1,13 +1,13 @@
 "use client";
 
 import Image, { type ImageProps } from "next/image";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 import { ImageIcon } from "lucide-react";
 
 /**
  * ResponsiveImage component with consistent sizing and error handling.
- * Provides fallback image on error and maintains aspect ratio.
+ * Provides a fallback on error while preserving the requested object-fit.
  */
 export function ResponsiveImage({
   src,
@@ -18,7 +18,7 @@ export function ResponsiveImage({
   sizes,
   priority = false,
   fill = false,
-  objectFit = "cover",
+  objectFit = "contain",
   ...props
 }: ImageProps & {
   objectFit?: "cover" | "contain" | "fill" | "none" | "scale-down";
@@ -35,7 +35,7 @@ export function ResponsiveImage({
         className={cn(
           "flex items-center justify-center bg-muted text-muted-foreground",
           fill ? "absolute inset-0" : "",
-          className
+          className,
         )}
         style={
           !fill && width && height
@@ -45,7 +45,9 @@ export function ResponsiveImage({
       >
         <div className="flex flex-col items-center gap-2 p-4">
           <ImageIcon className="size-8 opacity-50" />
-          <span className="text-xs text-muted-foreground">Image unavailable</span>
+          <span className="text-xs text-muted-foreground">
+            Image unavailable
+          </span>
         </div>
       </div>
     );
@@ -57,7 +59,7 @@ export function ResponsiveImage({
       alt={alt}
       width={width}
       height={height}
-      className={cn("object-cover", className)}
+      className={cn("object-contain", className)}
       style={{ objectFit }}
       sizes={sizes}
       priority={priority}
@@ -81,7 +83,7 @@ export function ImageWithFallback({
   sizes,
   priority = false,
   fill = false,
-  objectFit = "cover",
+  objectFit = "contain",
   ...props
 }: ImageProps & {
   fallbackSrc?: string;
@@ -89,16 +91,15 @@ export function ImageWithFallback({
 }) {
   const [currentSrc, setCurrentSrc] = useState(src);
 
+  useEffect(() => {
+    setCurrentSrc(src);
+  }, [src]);
+
   const handleError = () => {
     if (currentSrc !== fallbackSrc) {
       setCurrentSrc(fallbackSrc);
     }
   };
-
-  // Reset source when src prop changes
-  useState(() => {
-    setCurrentSrc(src);
-  });
 
   return (
     <Image
@@ -106,7 +107,7 @@ export function ImageWithFallback({
       alt={alt}
       width={width}
       height={height}
-      className={cn("object-cover", className)}
+      className={cn("object-contain", className)}
       style={{ objectFit }}
       sizes={sizes}
       priority={priority}
@@ -127,7 +128,7 @@ export function AspectRatioImage({
   className,
   sizes,
   priority = false,
-  objectFit = "cover",
+  objectFit = "contain",
 }: {
   src: string;
   alt: string;
@@ -155,26 +156,34 @@ export function AspectRatioImage({
         className={cn(
           "relative flex items-center justify-center bg-muted text-muted-foreground",
           aspectRatioClasses[aspectRatio],
-          className
+          className,
         )}
       >
         <div className="flex flex-col items-center gap-2 p-4">
           <ImageIcon className="size-8 opacity-50" />
-          <span className="text-xs text-muted-foreground">Image unavailable</span>
+          <span className="text-xs text-muted-foreground">
+            Image unavailable
+          </span>
         </div>
       </div>
     );
   }
 
   return (
-    <div className={cn("relative overflow-hidden", aspectRatioClasses[aspectRatio], className)}>
+    <div
+      className={cn(
+        "relative overflow-hidden",
+        aspectRatioClasses[aspectRatio],
+        className,
+      )}
+    >
       <Image
         src={src}
         alt={alt}
         fill
         sizes={sizes}
         priority={priority}
-        className="object-cover"
+        className="object-contain"
         style={{ objectFit }}
         onError={() => setHasError(true)}
       />
