@@ -26,11 +26,13 @@ export function Hero({ heroProduct, t }: { heroProduct: Product | undefined; t: 
             <span aria-hidden="true" className="h-px w-10 bg-accent" />
             {t.heroBadge}
           </p>
-          <h1 id="hero-heading" className="type-display mt-6 max-w-3xl text-balance">
-            {t.heroTitle}
+        <h1
+          id="hero-heading"
+          className="type-display mt-6 max-w-[560px] text-balance !text-[clamp(2.8rem,10vw,5.5rem)] !leading-[0.9] !tracking-[-0.06em] font-black"
+        >
+          <span className="block">{t.heroTitle}</span>
             <span className="block text-primary-text">{t.heroTitleAccent}</span>
-          </h1>
-          <p className="mt-6 max-w-xl text-lg leading-8 text-foreground-secondary">{t.heroText}</p>
+          </h1>          <p className="mt-6 max-w-xl text-lg leading-8 text-foreground-secondary">{t.heroText}</p>
           <div className="mt-10 flex flex-wrap gap-3">
             <Link href="/search" className={buttonVariants({ size: "lg" })}>
               {t.exploreAll} <ArrowRightIcon aria-hidden="true" className="rtl:-scale-x-100" />
