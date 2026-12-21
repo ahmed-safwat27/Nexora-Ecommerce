@@ -2,15 +2,15 @@
 
 import { randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
+import { unstable_rethrow } from "next/navigation";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { reportServerError } from "@/lib/observability";
-import { calculateCommerceSummary, type CouponRule } from "@/lib/commerce/money";
-import {
-  cartSnapshotChanged,
-  mergeCartItems,
-  parseCartItems,
-} from "@/lib/cart-utils";
+import { readCartCount } from "@/lib/cart-count";
+import { cartSnapshotChanged, decodeCartNotices, isValidSessionCartId, parseStoredCartItems } from "@/lib/cart-utils";
+import { persistCartRevision, recalculateCart, type CartTotals } from "@/lib/cart-core";
+import { issueGuestCartCookie, mergeGuestCartFromCookie } from "@/lib/cart-merge";
+import { CART_NOTICE_COOKIE, CART_PLACEHOLDER_IMAGE, SESSION_CART_ID_COOKIE } from "@/lib/constants/cart";
 import {
   addItemToCartSchema,
   cartVariantIdSchema,
@@ -19,38 +19,13 @@ import {
   type CartItem,
 } from "@/lib/validators";
 
-/** Cookie name for guest cart session ID */
-const SESSION_CART_ID_COOKIE = "sessionCartId";
-
-/** Generate a unique session cart ID for guest users */
-function generateSessionCartId(): string {
-  return `guest_${randomUUID()}`;
-}
-
-/** Stop an authenticated cart from remaining addressable as a guest cart. */
-async function clearSessionCartId(): Promise<void> {
-  const cookieStore = await cookies();
-  cookieStore.delete(SESSION_CART_ID_COOKIE);
-}
-
 /** Get or create session cart ID from cookies */
 async function getSessionCartId(): Promise<string> {
   const cookieStore = await cookies();
-  let sessionCartId = cookieStore.get(SESSION_CART_ID_COOKIE)?.value;
-
-  if (!sessionCartId) {
-    sessionCartId = generateSessionCartId();
-    // Set cookie for 30 days
-    cookieStore.set(SESSION_CART_ID_COOKIE, sessionCartId, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      maxAge: 60 * 60 * 24 * 30, // 30 days
-      path: "/",
-    });
-  }
-
-  return sessionCartId;
+  const existing = cookieStore.get(SESSION_CART_ID_COOKIE)?.value;
+  // The cookie is client-controlled: only accept an identifier shaped like the
+  // ones this server issues. Anything else is replaced with a fresh one.
+  return isValidSessionCartId(existing) ? existing : issueGuestCartCookie();
 }
 
 /** Get the current authenticated user */
@@ -63,6 +38,14 @@ async function getCurrentUser() {
 async function getCartOwner() {
   const user = await getCurrentUser();
 
+  if (user?.id) {
+    // A signed-in browser that still carries a guest cart cookie means the
+    // sign-in merge did not complete (or the cart was created afterwards).
+    // Retry it here; it is idempotent, never throws, and is a no-op without
+    // the cookie. The user id comes from the trusted session.
+    await mergeGuestCartFromCookie(user.id);
+  }
+
   return {
     user,
     sessionCartId: user ? null : await getSessionCartId(),
@@ -73,7 +56,7 @@ async function getCartOwner() {
 async function findOrCreateCart(sessionCartId: string, userId?: string | null) {
   const where = userId
     ? { userId }
-    : { sessionCartId };
+    : { sessionCartId, AND: { userId: null } };
 
   const existingCart = await prisma.cart.findUnique({ where });
   if (existingCart) {
@@ -121,98 +104,17 @@ async function buildCartItem(productId: string, variantId: string, quantity: num
   if (quantity > variant.stock) return { success: false, error: `Only ${variant.stock} item(s) available in stock` };
   return { success: true, item: {
     productId: variant.product.id, variantId: variant.id, sku: variant.sku, variantName: variant.name,
-    name: variant.product.name, slug: variant.product.slug, image: variant.product.productImages[0]?.url ?? "/images/placeholder.jpg",
+    name: variant.product.name, slug: variant.product.slug, image: variant.product.productImages[0]?.url ?? CART_PLACEHOLDER_IMAGE,
     price: variant.price.toString(), quantity,
   } };
-}
-
-/** Recalculate cart totals and validate exact sellable variants. */
-async function recalculateCart(items: CartItem[], couponCode?: string | null) {
-  const errors: string[] = [];
-  const validItems: CartItem[] = [];
-  const variants = await prisma.productVariant.findMany({
-    where: { id: { in: items.map((item) => item.variantId) } },
-    select: {
-      id: true,
-      productId: true,
-      stock: true,
-      price: true,
-      sku: true,
-      name: true,
-      status: true,
-      product: { select: { status: true } },
-    },
-  });
-  const variantsById = new Map(variants.map((variant) => [variant.id, variant]));
-
-  for (const item of items) {
-    const variant = variantsById.get(item.variantId);
-    if (
-      !variant ||
-      variant.productId !== item.productId ||
-      variant.status !== "ACTIVE" ||
-      variant.product.status !== "ACTIVE" ||
-      variant.stock <= 0
-    ) {
-      errors.push(`${item.name} (${item.variantName}) is unavailable`);
-      continue;
-    }
-    const currentPrice = variant.price.toString();
-    if (item.price !== currentPrice) errors.push(`${item.name} · ${variant.name} changed from ${item.price} to ${currentPrice}.`);
-    const updatedItem = { ...item, price: currentPrice, sku: variant.sku, variantName: variant.name };
-    if (item.quantity > variant.stock) { updatedItem.quantity = variant.stock; errors.push(`${item.name} quantity reduced to ${variant.stock}`); }
-    validItems.push(updatedItem);
-  }
-  const coupon = couponCode ? await prisma.coupon.findUnique({ where: { code: couponCode } }) : null;
-  const rule: CouponRule | null = coupon ? { ...coupon, value: coupon.value.toString(), minimumSubtotal: coupon.minimumSubtotal.toString() } : null;
-  const summary = calculateCommerceSummary(validItems.map((item) => ({ unitPrice: item.price, quantity: item.quantity })), rule);
-  return { validItems, itemsPrice: summary.subtotal, discountPrice: summary.discountPrice, shippingPrice: summary.shippingPrice, taxPrice: summary.taxPrice, totalPrice: summary.totalPrice, currency: summary.currency, couponCode: summary.couponCode, couponError: couponCode ? summary.couponError ?? (coupon ? null : "This coupon does not exist.") : null, errors };
 }
 
 export type CartActionResult = {
   success: boolean;
   message?: string;
   errors?: string[];
-  cart?: {
-    items: CartItem[];
-    itemsPrice: string;
-    shippingPrice: string;
-    taxPrice: string;
-    totalPrice: string;
-    discountPrice: string;
-    currency: string;
-    couponCode: string | null;
-  };
+  cart?: CartTotals;
 };
-
-type CartTotals = NonNullable<CartActionResult["cart"]>;
-
-/**
- * Persist a cart snapshot only if nobody has changed it since it was read.
- * This prevents concurrent tabs/requests from silently overwriting each other.
- */
-async function persistCartRevision(
-  id: string,
-  version: number,
-  cart: CartTotals,
-): Promise<boolean> {
-  const result = await prisma.cart.updateMany({
-    where: { id, version },
-    data: {
-      items: cart.items as unknown as object[],
-      itemsPrice: cart.itemsPrice,
-      shippingPrice: cart.shippingPrice,
-      taxPrice: cart.taxPrice,
-      totalPrice: cart.totalPrice,
-      discountPrice: cart.discountPrice,
-      currency: cart.currency,
-      couponCode: cart.couponCode,
-      version: { increment: 1 },
-    },
-  });
-
-  return result.count === 1;
-}
 
 const CART_CONFLICT_MESSAGE =
   "Your cart changed in another request. Please review it and try again.";
@@ -250,7 +152,7 @@ export async function addItemToCart(
     );
 
     // Parse existing items
-    const existingItems: CartItem[] = parseCartItems(cart.items);
+    const existingItems: CartItem[] = parseStoredCartItems(cart.items);
 
     // Check if item already exists - merge quantities
     const existingIndex = existingItems.findIndex(
@@ -320,16 +222,57 @@ export async function addItemToCart(
 /**
  * Get the current user's/guest's cart.
  */
+type CartRow = NonNullable<Awaited<ReturnType<typeof prisma.cart.findUnique>>>;
+
+/** Recalculate a stored cart against authoritative data without writing anything. */
+async function reconcileCart(cart: CartRow) {
+  const recalculated = await recalculateCart(parseStoredCartItems(cart.items), cart.couponCode);
+  const nextCart: CartTotals = {
+    items: recalculated.validItems,
+    itemsPrice: recalculated.itemsPrice,
+    shippingPrice: recalculated.shippingPrice,
+    taxPrice: recalculated.taxPrice,
+    totalPrice: recalculated.totalPrice,
+    discountPrice: recalculated.discountPrice,
+    currency: recalculated.currency,
+    couponCode: recalculated.couponCode,
+  };
+  // Prisma Decimals stringify without trailing zeros ("275", "275.5") while the
+  // calculator always emits two decimals ("275.00"). Compare like with like, or
+  // every read looks "changed" and writes (and bumps version) for nothing.
+  const changed = cartSnapshotChanged(
+    cart.items,
+    {
+      itemsPrice: cart.itemsPrice.toFixed(2),
+      shippingPrice: cart.shippingPrice.toFixed(2),
+      taxPrice: cart.taxPrice.toFixed(2),
+      totalPrice: cart.totalPrice.toFixed(2),
+      discountPrice: cart.discountPrice.toFixed(2),
+      currency: cart.currency,
+      couponCode: cart.couponCode,
+    },
+    nextCart,
+  );
+  const errors = [...recalculated.errors, ...(recalculated.couponError ? [recalculated.couponError] : [])];
+  return { nextCart, changed, errors };
+}
+
+/** Consume (read and delete) change notices left by the sign-in cart merge. */
+async function takeCartNotices(): Promise<string[]> {
+  const cookieStore = await cookies();
+  const raw = cookieStore.get(CART_NOTICE_COOKIE)?.value;
+  if (raw === undefined) return [];
+  cookieStore.delete(CART_NOTICE_COOKIE);
+  return decodeCartNotices(raw);
+}
+
 export async function getCart(): Promise<CartActionResult> {
   try {
     const { sessionCartId, user } = await getCartOwner();
+    const where = user?.id ? { userId: user.id } : { sessionCartId: sessionCartId!, AND: { userId: null } };
+    const notices = await takeCartNotices();
 
-    // Find cart for authenticated user or guest
-    const cart = await prisma.cart.findUnique({
-      where: user?.id
-        ? { userId: user.id }
-        : { sessionCartId: sessionCartId! },
-    });
+    const cart = await prisma.cart.findUnique({ where });
 
     if (!cart) {
       // Return empty cart
@@ -345,46 +288,29 @@ export async function getCart(): Promise<CartActionResult> {
           currency: "EGP",
           couponCode: null,
         },
+        ...(notices.length > 0 ? { errors: notices } : {}),
       };
     }
 
     // Recalculate to ensure prices and stock are current
-    const items: CartItem[] = parseCartItems(cart.items);
-    const recalculated = await recalculateCart(items, cart.couponCode);
-    const nextCart = {
-      items: recalculated.validItems,
-      itemsPrice: recalculated.itemsPrice,
-      shippingPrice: recalculated.shippingPrice,
-      taxPrice: recalculated.taxPrice,
-      totalPrice: recalculated.totalPrice,
-      discountPrice: recalculated.discountPrice,
-      currency: recalculated.currency,
-      couponCode: recalculated.couponCode,
-    };
+    const reconciled = await reconcileCart(cart);
+    const { changed } = reconciled;
+    let { nextCart, errors } = reconciled;
 
-    // Persist authoritative stock, prices, and totals only when they changed.
-    if (
-      cartSnapshotChanged(
-        cart.items,
-        {
-          itemsPrice: cart.itemsPrice.toString(),
-          shippingPrice: cart.shippingPrice.toString(),
-          taxPrice: cart.taxPrice.toString(),
-          totalPrice: cart.totalPrice.toString(),
-          discountPrice: cart.discountPrice.toString(),
-          currency: cart.currency,
-          couponCode: cart.couponCode,
-        },
-        nextCart,
-      )
-    ) {
-      await persistCartRevision(cart.id, cart.version, nextCart);
+    // Persist authoritative stock, prices, and totals only when they changed,
+    // and only if nobody else changed the cart since we read it.
+    if (changed && !(await persistCartRevision(cart.id, cart.version, nextCart))) {
+      // Someone else wrote the cart in between. Never overwrite their change
+      // with our stale snapshot: show the latest stored cart instead (read-only,
+      // no retry loop; the next read reconciles it if it still needs it).
+      const latest = await prisma.cart.findUnique({ where });
+      if (latest) ({ nextCart, errors } = await reconcileCart(latest));
     }
 
     return {
       success: true,
       cart: nextCart,
-      errors: [...recalculated.errors, ...(recalculated.couponError ? [recalculated.couponError] : [])],
+      errors: [...notices, ...errors],
     };
   } catch (error) {
     reportServerError("commerce.cart_read_failed", {}, error);
@@ -414,14 +340,14 @@ export async function updateCartItem(
     const cart = await prisma.cart.findUnique({
       where: user?.id
         ? { userId: user.id }
-        : { sessionCartId: sessionCartId! },
+        : { sessionCartId: sessionCartId!, AND: { userId: null } },
     });
 
     if (!cart) {
       return { success: false, message: "Cart not found" };
     }
 
-    const items: CartItem[] = parseCartItems(cart.items);
+    const items: CartItem[] = parseStoredCartItems(cart.items);
     const itemIndex = items.findIndex((item) => item.variantId === variantId);
 
     if (itemIndex < 0) {
@@ -504,14 +430,14 @@ export async function removeCartItem(variantId: string): Promise<CartActionResul
     const cart = await prisma.cart.findUnique({
       where: user?.id
         ? { userId: user.id }
-        : { sessionCartId: sessionCartId! },
+        : { sessionCartId: sessionCartId!, AND: { userId: null } },
     });
 
     if (!cart) {
       return { success: false, message: "Cart not found" };
     }
 
-    const items: CartItem[] = parseCartItems(cart.items);
+    const items: CartItem[] = parseStoredCartItems(cart.items);
     if (!items.some((item) => item.variantId === variantId)) {
       return { success: false, message: "Item not found in cart" };
     }
@@ -555,9 +481,9 @@ export async function applyCouponToCart(code: string): Promise<CartActionResult>
   if (!parsed.success) return { success: false, message: "Enter a valid coupon code." };
   try {
     const { sessionCartId, user } = await getCartOwner();
-    const cart = await prisma.cart.findUnique({ where: user?.id ? { userId: user.id } : { sessionCartId: sessionCartId! } });
-    if (!cart || parseCartItems(cart.items).length === 0) return { success: false, message: "Add an item before applying a coupon." };
-    const recalculated = await recalculateCart(parseCartItems(cart.items), parsed.data);
+    const cart = await prisma.cart.findUnique({ where: user?.id ? { userId: user.id } : { sessionCartId: sessionCartId!, AND: { userId: null } } });
+    if (!cart || parseStoredCartItems(cart.items).length === 0) return { success: false, message: "Add an item before applying a coupon." };
+    const recalculated = await recalculateCart(parseStoredCartItems(cart.items), parsed.data);
     if (recalculated.couponError) return { success: false, message: recalculated.couponError };
     const nextCart = { items: recalculated.validItems, itemsPrice: recalculated.itemsPrice, discountPrice: recalculated.discountPrice, shippingPrice: recalculated.shippingPrice, taxPrice: recalculated.taxPrice, totalPrice: recalculated.totalPrice, currency: recalculated.currency, couponCode: recalculated.couponCode };
     if (!(await persistCartRevision(cart.id, cart.version, nextCart))) return { success: false, message: CART_CONFLICT_MESSAGE };
@@ -572,9 +498,9 @@ export async function applyCouponToCart(code: string): Promise<CartActionResult>
 export async function removeCouponFromCart(): Promise<CartActionResult> {
   try {
     const { sessionCartId, user } = await getCartOwner();
-    const cart = await prisma.cart.findUnique({ where: user?.id ? { userId: user.id } : { sessionCartId: sessionCartId! } });
+    const cart = await prisma.cart.findUnique({ where: user?.id ? { userId: user.id } : { sessionCartId: sessionCartId!, AND: { userId: null } } });
     if (!cart) return { success: false, message: "Cart not found." };
-    const recalculated = await recalculateCart(parseCartItems(cart.items), null);
+    const recalculated = await recalculateCart(parseStoredCartItems(cart.items), null);
     const nextCart = { items: recalculated.validItems, itemsPrice: recalculated.itemsPrice, discountPrice: recalculated.discountPrice, shippingPrice: recalculated.shippingPrice, taxPrice: recalculated.taxPrice, totalPrice: recalculated.totalPrice, currency: recalculated.currency, couponCode: null };
     if (!(await persistCartRevision(cart.id, cart.version, nextCart))) return { success: false, message: CART_CONFLICT_MESSAGE };
     return { success: true, message: "Coupon removed.", cart: nextCart };
@@ -595,7 +521,7 @@ export async function clearCart(): Promise<CartActionResult> {
     const cart = await prisma.cart.findUnique({
       where: user?.id
         ? { userId: user.id }
-        : { sessionCartId: sessionCartId! },
+        : { sessionCartId: sessionCartId!, AND: { userId: null } },
     });
 
     if (!cart) {
@@ -644,84 +570,24 @@ export async function clearCart(): Promise<CartActionResult> {
 }
 
 /**
- * Handle cart merging when a guest user signs in.
- * Called after successful authentication.
+ * Total units in the caller's cart, for the header badge. Strictly read-only:
+ * one indexed lookup selecting only `items`, no reconciliation, no guest-cart
+ * merge and no cookie is issued or changed. A guest without a valid cart
+ * cookie costs no query at all. Never throws; any failure shows no badge.
  */
-export async function mergeGuestCartIntoUserCart(userId: string): Promise<void> {
+export async function getCartItemCount(): Promise<number> {
   try {
-    const sessionCartId = await getSessionCartId();
-
-    // Find guest cart
-    const guestCart = await prisma.cart.findUnique({
-      where: { sessionCartId },
-    });
-
-    const guestItems = parseCartItems(guestCart?.items);
-
-    if (!guestCart || guestItems.length === 0) {
-      // No guest cart or empty - nothing to merge
-      return;
-    }
-
-    // Find or create user cart
-    const userCart = await prisma.cart.findUnique({
-      where: { userId },
-    });
-
-    if (!userCart) {
-      // User has no cart - simply transfer guest cart
-      const transferred = await prisma.cart.updateMany({
-        where: { id: guestCart.id, version: guestCart.version },
-        data: {
-          userId,
-          // The cookie is deleted below. Give the authenticated cart a fresh,
-          // unissued identity so the old guest identifier cannot address it.
-          sessionCartId: `user_${randomUUID()}`,
-          version: { increment: 1 },
-        },
-      });
-      if (transferred.count !== 1) {
-        throw new Error(CART_CONFLICT_MESSAGE);
-      }
-      await clearSessionCartId();
-      return;
-    }
-
-    // Both carts exist - merge them
-    const userItems: CartItem[] = parseCartItems(userCart.items);
-    const mergedItems = mergeCartItems(userItems, guestItems);
-
-    // Recalculate with stock validation
-    const recalculated = await recalculateCart(mergedItems, userCart.couponCode);
-
-    // Update the user cart and remove the guest cart atomically so we
-    // cannot leave two carts behind if either database write fails.
-    await prisma.$transaction(async (tx) => {
-      const updated = await tx.cart.updateMany({
-        where: { id: userCart.id, version: userCart.version },
-        data: {
-          items: recalculated.validItems as unknown as object[],
-          itemsPrice: recalculated.itemsPrice,
-          shippingPrice: recalculated.shippingPrice,
-          taxPrice: recalculated.taxPrice,
-          totalPrice: recalculated.totalPrice,
-          discountPrice: recalculated.discountPrice,
-          currency: recalculated.currency,
-          couponCode: recalculated.couponCode,
-          version: { increment: 1 },
-        },
-      });
-      const deleted = await tx.cart.deleteMany({
-        where: { id: guestCart.id, version: guestCart.version },
-      });
-
-      if (updated.count !== 1 || deleted.count !== 1) {
-        throw new Error(CART_CONFLICT_MESSAGE);
-      }
-    });
-    await clearSessionCartId();
+    const user = await getCurrentUser();
+    const guestCookie = user?.id ? null : (await cookies()).get(SESSION_CART_ID_COOKIE)?.value;
+    return await readCartCount(
+      (where) => prisma.cart.findUnique({ where, select: { items: true } }),
+      user?.id,
+      guestCookie,
+    );
   } catch (error) {
-    reportServerError("commerce.cart_merge_failed", { userId }, error);
-    // Don't throw - cart merge failure shouldn't break sign-in
+    // Framework control-flow signals (dynamic rendering, redirects, not-found) must not be swallowed.
+    unstable_rethrow(error);
+    reportServerError("commerce.cart_count_failed", {}, error);
+    return 0;
   }
 }

@@ -1,4 +1,6 @@
-import { z } from "zod";
+import { z } from "@/lib/zod";
+import { EGYPT_LATITUDE_RANGE, EGYPT_LONGITUDE_RANGE } from "@/lib/egypt-bounds";
+import { normalizePhoneInput, PHONE_PATTERN } from "@/lib/phone";
 import { ORDER_STATUSES, PAYMENT_STATUSES } from "@/lib/order-utils";
 
 /* -------------------------------------------------------------------------- */
@@ -294,8 +296,7 @@ export const insertCartItemSchema = z.object({
  * wrong data (map misclicks, bad client input), not to reject legitimate
  * delivery addresses.
  */
-export const EGYPT_LATITUDE_RANGE = { min: 21.5, max: 32 } as const;
-export const EGYPT_LONGITUDE_RANGE = { min: 24.5, max: 37 } as const;
+export { EGYPT_LATITUDE_RANGE, EGYPT_LONGITUDE_RANGE };
 
 /**
  * Optional Google Maps location refinement captured during checkout.
@@ -337,14 +338,52 @@ export const shippingLocationSchema = z
 
 export type ShippingLocation = z.infer<typeof shippingLocationSchema>;
 
+/**
+ * One phone rule for checkout, the profile and every saved address. Localized
+ * digits are converted to ASCII BEFORE validation and persistence (see
+ * `lib/phone.ts`), so what is stored, snapshotted on the order and sent to
+ * Paymob is always ASCII. The accepted shape itself is unchanged.
+ */
+const phoneNumberSchema = z
+  .string()
+  .transform(normalizePhoneInput)
+  .pipe(z.string().trim().min(8, "Phone number is required").max(20).regex(PHONE_PATTERN, "Enter a valid phone number"));
+
+/** Longest delivery note accepted (Phase 4E): apartment, floor, entrance and short courier instructions. */
+export const DELIVERY_NOTES_MAX_LENGTH = 300;
+
+// C0 control characters other than tab/newline, DEL, and the bidirectional override/isolate characters
+// (U+202A-U+202E, U+2066-U+2069): the latter can reorder text so a note displays as something it is not.
+// Arabic and English letters, digits, punctuation, emoji and ZWNJ/ZWJ are all allowed.
+const UNSUPPORTED_NOTE_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/;
+
+/**
+ * Optional, order-level delivery notes (Phase 4E). Blank means "none" (absent, never an empty string).
+ * Line breaks are normalized to "\n" and the text is trimmed BEFORE the length check, so what is
+ * validated is exactly what is stored in the immutable order `shippingAddress` snapshot. Notes are
+ * never written to the saved `Address` table.
+ */
+export const deliveryNotesSchema = z.preprocess(
+  (value) => {
+    if (value === null || value === undefined) return undefined;
+    if (typeof value !== "string") return value;
+    const normalized = value.replace(/\r\n?/g, "\n").trim();
+    return normalized === "" ? undefined : normalized;
+  },
+  z
+    .string()
+    .max(DELIVERY_NOTES_MAX_LENGTH, "Delivery notes must be 300 characters or fewer")
+    .refine((value) => !UNSUPPORTED_NOTE_CHARACTERS.test(value), "Delivery notes contain unsupported characters")
+    .optional(),
+);
+
 export const shippingAddressSchema = z.object({
   fullName: z.string().trim().min(2, "Full name is required").max(100),
   address: z.string().trim().min(5, "Street address is required").max(200),
   city: z.string().trim().min(2, "City is required").max(100),
   postalCode: z.string().trim().min(2, "Postal code is required").max(20),
   country: z.string().trim().min(2, "Country is required").max(100),
-  phone: z.string().trim().min(8, "Phone number is required").max(20)
-    .regex(/^\+?[0-9 ()-]+$/, "Enter a valid phone number").optional(),
+  phone: phoneNumberSchema.optional(),
   // Optional Google Maps refinement. Always absent on historical orders and
   // on addresses saved before Phase 4 — every field here is optional so
   // those records keep parsing successfully.
@@ -352,18 +391,42 @@ export const shippingAddressSchema = z.object({
   longitude: z.number().min(-180).max(180).optional(),
   formattedAddress: z.string().trim().max(300).optional(),
   placeId: z.string().trim().max(300).optional(),
+  // Phase 4E: order-level delivery notes. Absent on every historical order, so those keep parsing.
+  deliveryNotes: deliveryNotesSchema,
 });
 
 export type ShippingAddress = z.infer<typeof shippingAddressSchema>;
 
 export const orderItemSchema = cartItemSchema;
 
+/** Maximum saved addresses per customer: an abuse guard, not a product rule. Keep in sync with the message `srvAddressLimitReached`. */
+export const MAX_ADDRESSES_PER_USER = 10;
+
+const blankToUndefined = (value: unknown) => (value === null || (typeof value === "string" && value.trim() === "") ? undefined : value);
+
+/**
+ * One saved address (Phase 4D). Reuses the exact field rules of `shippingAddressSchema` and the shared
+ * phone rule; only the label is new. The phone and label are optional here, and a blank form field
+ * means "none" (not a validation error). Map coordinates are NOT part of this schema: they go through
+ * `lib/addresses/location.ts`, which applies the pair and Egypt-delivery-area rules and the
+ * preserve-or-invalidate decision.
+ */
+export const addressBookSchema = shippingAddressSchema
+  .pick({ fullName: true, address: true, city: true, postalCode: true, country: true })
+  .extend({
+    label: z.preprocess(blankToUndefined, z.string().trim().max(40, "Label must be 40 characters or fewer").optional()),
+    phone: z.preprocess(blankToUndefined, phoneNumberSchema.optional()),
+  });
+export type AddressBookInput = z.infer<typeof addressBookSchema>;
+
+export const addressIdSchema = z.string().uuid("Invalid address ID");
+
 export const orderIdSchema = z.string().uuid("Invalid order ID");
 
 export const notificationIdSchema = z.string().uuid("Invalid notification ID");
 
 export const checkoutSchema = shippingAddressSchema.extend({
-  phone: z.string().trim().min(8, "Phone number is required").max(20).regex(/^\+?[0-9 ()-]+$/, "Enter a valid phone number"),
+  phone: phoneNumberSchema,
   paymentMethod: z.enum(["COD", "PAYMOB"]),
   shippingMethod: z.literal("STANDARD"),
   checkoutKey: z.string().uuid("Invalid checkout request"),
@@ -473,6 +536,60 @@ export const adminCouponSchema = z.object({
 });
 
 /* -------------------------------------------------------------------------- */
+/* Payment reconciliation and refund recording (Phase 6)                      */
+/* -------------------------------------------------------------------------- */
+
+export const paymentIdSchema = z.string().uuid("Invalid payment ID");
+export const reconciliationCaseIdSchema = z.string().uuid("Invalid case ID");
+export const RECONCILIATION_CASE_STATUSES = ["OPEN", "UNDER_REVIEW", "RESOLVED", "DISMISSED"] as const;
+export const RECONCILIATION_REASONS = [
+  "UNKNOWN_PAYMENT", "REFUND_REPORTED", "INTEGRATION_MISMATCH", "CHILD_TRANSACTION", "TRANSITION_NOT_ALLOWED",
+  "ALREADY_COLLECTED", "SECOND_COLLECTION", "SECOND_COLLECTION_RACE", "AMOUNT_MISMATCH", "CURRENCY_MISMATCH",
+] as const;
+export const RECONCILIATION_PROVIDERS = ["COD", "STRIPE", "PAYMOB"] as const;
+
+/** An HTML checkbox arrives as "on" (or is absent); anything else is false. A client cannot smuggle in a truthy object. */
+const checkbox = z.preprocess((value) => value === "on" || value === "true" || value === true, z.boolean());
+const NOTE_MIN = 10;
+
+export const recordRefundSchema = z.object({
+  paymentId: paymentIdSchema,
+  caseId: z.preprocess(blankToUndefined, reconciliationCaseIdSchema.optional()),
+  amount: z.string().trim().regex(/^\d{1,10}(?:\.\d{1,2})?$/, "Enter an amount greater than zero with at most two decimals.")
+    .refine((value) => Number(value) > 0, "Enter an amount greater than zero with at most two decimals."),
+  currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/, "Enter a valid three-letter currency code."),
+  reason: z.string().trim().min(NOTE_MIN, "Describe how the refund was verified (at least 10 characters).").max(500),
+  providerRefundReference: z.preprocess(blankToUndefined, z.string().trim().max(100).regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/, "A refund reference can only contain letters, digits and . _ : / -").optional()),
+  externalRefundedAt: z.preprocess(blankToUndefined, z.coerce.date().optional())
+    .refine((date) => !date || date.getTime() <= Date.now() + 5 * 60_000, "The external refund date cannot be in the future."),
+  confirmVerified: checkbox.refine((value) => value === true, "Confirm that you verified this refund in the provider dashboard."),
+  // The id of a refund operation the SERVER opened for this payment (Phase 6.1). It must be a UUID here; whether the server
+  // actually issued it, for this payment, and whether it is still open is decided inside the transaction. It is an identity,
+  // never an authorization.
+  operationId: z.string().uuid("Invalid request key"),
+});
+
+export const openRefundOperationSchema = z.object({ paymentId: paymentIdSchema });
+
+export const startCaseReviewSchema = z.object({ caseId: reconciliationCaseIdSchema });
+
+export const closeReconciliationCaseSchema = z.object({
+  caseId: reconciliationCaseIdSchema,
+  outcome: z.enum(["RESOLVED", "DISMISSED"]),
+  note: z.string().trim().min(NOTE_MIN, "A resolution note of at least 10 characters is required.").max(1000),
+  confirmReviewed: checkbox.refine((value) => value === true, "Confirm that you reviewed this case in the provider dashboard."),
+  confirmNoRefund: checkbox,
+});
+
+export const linkReconciliationCaseSchema = z.object({
+  caseId: reconciliationCaseIdSchema,
+  paymentId: paymentIdSchema,
+  explanation: z.string().trim().min(NOTE_MIN, "Explain how you verified this link (at least 10 characters).").max(1000),
+  confirmVerified: checkbox.refine((value) => value === true, "Confirm that you verified this transaction in the provider dashboard."),
+});
+
+
+/* -------------------------------------------------------------------------- */
 /* Support messaging (Phase 8)                                                */
 /* -------------------------------------------------------------------------- */
 
@@ -491,4 +608,4 @@ export const supportMessageContentSchema = z
   .min(1, "Message cannot be empty")
   .max(2000, "Message is too long (2000 characters max)");
 
-export const supportConversationStatusSchema = z.enum(["OPEN", "CLOSED"]);
+export const supportConversationStatusSchema = z.enum(["OPEN", "WAITING_FOR_CUSTOMER", "RESOLVED", "CLOSED"]);

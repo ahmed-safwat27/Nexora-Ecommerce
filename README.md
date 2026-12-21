@@ -158,6 +158,11 @@ npm run build
 npm run start
 ```
 
+> **Address book (Phase 4D) changes this order once.** Stop every application instance older than Phase 4D *before*
+> `npx prisma migrate deploy` (an old instance would write the legacy address after it was migrated, and the new
+> application would keep serving the stale copy), run `scripts/address-rollout-check.sql` after the migration, and only then
+> start the new application. Exact procedure: `docs/address-book.md` section 3.
+
 Do not run the sample seed in a normal production deployment. The Prisma `pg`
 driver runs in the Node.js runtime; `proxy.ts` uses Next.js Proxy for session
 route protection. When self-hosting, place a reverse proxy in front of Next.js
@@ -190,7 +195,49 @@ normal production deploy must not set `ALLOW_PRODUCTION_SEED=true` and must not
 run `npm run seed`. The V1 release matrix is in
 [`docs/release-checklist.md`](docs/release-checklist.md).
 
+## Roadmap and Nexora Intelligence
+
+Remaining Commerce Core phases and the planned, independent **Nexora Intelligence** (AI) track are ordered in
+`docs/roadmap.md`. The AI design lives in `docs/nexora-intelligence.md` and `docs/nexora-intelligence-data-readiness.md`.
+AI-0 was planning only. *Update 2026-12-05:* the owner approved parallel development (`docs/track-b-parallel-execution.md`), and
+**AI-1 (Intelligence Core Foundation) is implemented on the Track B branch** behind feature flags that are **off by default**: with the
+flags off the application behaves exactly as at Phase 4F and needs no AI configuration or credentials. AI-1 is a foundation, not a
+product: no real model provider is selected, and nothing AI-related may reach production before Track A and Track B are complete,
+merged and validated (`CHECKPOINT_AI1.md`). The provider comparison is in `docs/nexora-intelligence-provider-evaluation.md`.
+
+## Notifications (Phase 7)
+
+In-app, bilingual notifications for customers and administrators, created only from verified server-side events (orders,
+payments, administrator-recorded refunds, stock, reconciliation). Design, event catalogue, failure behaviour, retention and
+rollback are in [`docs/notifications.md`](docs/notifications.md); the delivery report is
+[`CHECKPOINT_PHASE7.md`](CHECKPOINT_PHASE7.md). There are no email/SMS/push channels, and the retention purge
+(`npm run notifications:purge`, dry run by default) is not scheduled.
+
+## Customer support (Phase 8)
+
+Human customer support: customers open and follow conversations at `/account/support`; administrators work a shared inbox at
+`/admin/support`. English and Arabic, no AI, no attachments, no external channels. Design, lifecycle, idempotency,
+notifications, limits, retention proposal, migration and rollback are in [`docs/customer-support.md`](docs/customer-support.md);
+the delivery report is [`CHECKPOINT_PHASE8.md`](CHECKPOINT_PHASE8.md).
+
+## Admin Core and payment reconciliation (Phase 6)
+
+Admin authorization, audit trail, dashboard metric definitions and refund-aware figures are in
+[`docs/admin-core.md`](docs/admin-core.md). Durable reconciliation cases and administrator-recorded refunds (Nexora never
+executes a Paymob refund) are in [`docs/payment-reconciliation.md`](docs/payment-reconciliation.md). The delivery report is
+[`CHECKPOINT_PHASE6.md`](CHECKPOINT_PHASE6.md).
+
+Phase 6.1 (financial integrity hardening) added server-issued refund operations so a reload can never record the same refund
+twice, stricter database note checks, a lock that stops a late `PAID` callback from overwriting a recorded refund, and a clean
+no-database test mode. See section 12 of [`docs/payment-reconciliation.md`](docs/payment-reconciliation.md) and
+[`CHECKPOINT_PHASE6_1.md`](CHECKPOINT_PHASE6_1.md).
+
 ## Learn more
 
 - [Next.js Documentation](https://nextjs.org/docs)
 - [Prisma Documentation](https://www.prisma.io/docs)
+
+## Competition Preview (Phase 9 + AI-2.1)
+
+This branch is a locally runnable preview for a judging demo, not a production deployment. Start with `LOCAL_PREVIEW_GUIDE.md`;
+see `PHASE9_AI2.1_COMPETITION_INTEGRATION_REPORT.md` for what was verified, what is Coming Soon and the known limitations.

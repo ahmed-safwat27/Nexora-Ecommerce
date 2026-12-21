@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 
 import { Button } from "@/components/ui/button";
+import { useT } from "@/components/shared/locale-provider";
 
 export default function ErrorBoundary({
   error,
@@ -11,6 +12,8 @@ export default function ErrorBoundary({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  const { t } = useT();
+
   useEffect(() => {
     // In a real deployment this would report to an error-tracking service.
     console.error(error);
@@ -18,11 +21,11 @@ export default function ErrorBoundary({
 
   return (
     <div className="flex-center min-h-[60vh] flex-col gap-4 text-center">
-      <h1 className="h2-bold">Something went wrong</h1>
+      <h1 className="h2-bold">{t.somethingWentWrong}</h1>
       <p className="max-w-md text-muted-foreground">
-        We ran into an unexpected error while loading this page. Please try again.
+        {t.unexpectedErrorLoading}
       </p>
-      <Button onClick={reset}>Try again</Button>
+      <Button onClick={reset}>{t.tryAgain}</Button>
     </div>
   );
 }

@@ -3,7 +3,8 @@
 import { revalidatePath } from "next/cache";
 
 import { auth } from "@/auth";
-import { prisma } from "@/lib/prisma";
+import { saveProfileAddress } from "@/lib/addresses/address-book";
+import { readLocationFields } from "@/lib/addresses/location";
 import { reportServerError } from "@/lib/observability";
 import { profileSchema } from "@/lib/validators";
 
@@ -41,13 +42,18 @@ export async function updateProfileAction(
     };
   }
 
-  const { name, ...address } = parsed.data;
+  const { name, fullName, address, city, postalCode, country, phone } = parsed.data;
 
   try {
-    await prisma.user.update({
-      where: { id: session.user.id },
-      data: { name, address },
-    });
+    // The name stays on the user; the address is saved to the DEFAULT address row (updated in place,
+    // never duplicated). This form has no map fields, so the stored pin is kept while street and city
+    // are unchanged and cleared when either changes (see lib/addresses/location.ts).
+    await saveProfileAddress(
+      session.user.id,
+      name,
+      { fullName, address, city, postalCode, country, phone },
+      readLocationFields(formData),
+    );
   } catch (error) {
     reportServerError("account.profile_update_failed", { userId: session.user.id }, error);
     return {
@@ -57,5 +63,7 @@ export async function updateProfileAction(
   }
 
   revalidatePath("/account/profile");
+  revalidatePath("/account/addresses");
+  revalidatePath("/checkout");
   return { success: true, message: "Profile updated successfully." };
 }

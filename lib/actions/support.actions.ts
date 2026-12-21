@@ -3,222 +3,155 @@
 import { revalidatePath } from "next/cache";
 
 import { auth } from "@/auth";
-import { isAdminRole } from "@/lib/auth-utils";
-import { reportServerError } from "@/lib/observability";
+import { getAdminActorId } from "@/lib/admin/authz";
 import { prisma } from "@/lib/prisma";
-import { buildAutoReplyMessage, buildMessagePreview, SUPPORT_AUTO_REPLY_HOURS } from "@/lib/support";
-import { conversationIdSchema, supportMessageContentSchema } from "@/lib/validators";
 import { consumeRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
-
-export type SupportActionState = { success?: boolean; message?: string };
-
-/**
- * Re-checks the ADMIN role against the database on every call, matching
- * the rest of the admin action layer (admin.actions.ts, notification.actions.ts):
- * the session's role claim is never trusted on its own for authorization.
- */
-async function adminUserId(): Promise<string | null> {
-  const session = await auth();
-  if (!session?.user?.id) return null;
-  const user = await prisma.user.findUnique({ where: { id: session.user.id }, select: { role: true } });
-  return isAdminRole(user?.role) ? session.user.id : null;
-}
-
-async function customerUserId(): Promise<string | null> {
-  const session = await auth();
-  return session?.user?.id ?? null;
-}
+import { supportFail, type SupportResult } from "@/lib/support/model";
+import {
+  changeConversationStatus, createCustomerConversation, markAdminRead, markCustomerRead, sendAdminReply, sendCustomerMessage,
+  type CreateResult, type MessageResult, type StatusResult,
+} from "@/lib/support/service";
+import {
+  isUuidString, parseConversationId, parseCreateConversationInput, parseReplyInput, parseStatusInput,
+} from "@/lib/support/validation";
 
 /**
- * Customer sends a message. Creates the customer's one support conversation
- * on first use, or reopens it if it was CLOSED — "continuing a conversation"
- * always means this same thread. Message insert + conversation counter
- * update run in one transaction so the Admin unread count can never drift
- * from the messages that produced it.
+ * Support Server Actions (Phase 8).
+ *
+ * Server Actions are public POST endpoints, so each one authorizes ITSELF: the customer actions take the user id from the session
+ * (never from the client), and the admin actions re-read the ADMIN role from the database (`getAdminActorId`) on every call and the
+ * service re-checks it inside the write transaction. Input is `unknown` and parsed here; the client can only say WHAT it wants, never
+ * WHO it is. Results are stable error CODES (see SupportErrorCode), not English sentences: the UI localizes them.
+ *
+ * There is deliberately no auto-reply here. Every ADMIN-authored message in a conversation was written by a signed-in administrator.
  */
-export async function sendCustomerMessageAction(formData: FormData): Promise<SupportActionState> {
-  const customerId = await customerUserId();
-  if (!customerId) return { success: false, message: "You must be signed in to contact support." };
 
-  // Authenticated action, so keyed by user ID rather than IP. Bounds one
-  // customer flooding their own conversation thread (and, downstream, the
-  // Admin unread counters / inbox).
-  const limit = consumeRateLimit(`support:message:${customerId}`, RATE_LIMITS.SUPPORT_MESSAGE_PER_USER);
-  if (!limit.allowed) {
-    return { success: false, message: "You're sending messages too quickly. Please wait a moment and try again." };
-  }
+type Input = Record<string, unknown>;
+const asRecord = (raw: unknown): Input => (raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Input) : {});
 
-  const parsed = supportMessageContentSchema.safeParse(formData.get("content"));
-  if (!parsed.success) return { success: false, message: parsed.error.issues[0]?.message ?? "Invalid message." };
-  const content = parsed.data;
+async function customerId(): Promise<string | null> {
+  const session = await auth();
+  const id = session?.user?.id;
+  return isUuidString(id) ? id : null;
+}
 
-  const customer = await prisma.user.findUnique({ where: { id: customerId }, select: { name: true, email: true } });
-  const customerName = customer?.name?.trim() || customer?.email?.split("@")[0] || "there";
+/** Rate limit keyed by the authenticated user id; a refusal is a normal result, never a thrown error. */
+const limited = (scope: string, userId: string, config: Parameters<typeof consumeRateLimit>[1]): boolean =>
+  !consumeRateLimit(`support:${scope}:${userId}`, config).allowed;
 
-  try {
-    await prisma.$transaction(async (tx) => {
-      const conversation = await tx.supportConversation.upsert({
-        where: { customerId },
-        create: {
-          customerId,
-          status: "OPEN",
-          lastMessageAt: new Date(),
-          lastMessagePreview: buildMessagePreview({ content }),
-          adminUnreadCount: 1,
-        },
-        update: {
-          status: "OPEN",
-          lastMessageAt: new Date(),
-          lastMessagePreview: buildMessagePreview({ content }),
-          adminUnreadCount: { increment: 1 },
-        },
-      });
-
-      await tx.supportMessage.create({
-        data: { conversationId: conversation.id, senderId: customerId, senderRole: "CUSTOMER", content },
-      });
-
-      const adminReplySender = await tx.user.findFirst({
-        where: { role: "ADMIN" },
-        select: { id: true },
-      });
-
-      if (!adminReplySender) return;
-
-      const autoReplyMessage = buildAutoReplyMessage({
-        customerName,
-        conversationStatus: "OPEN",
-        supportHours: SUPPORT_AUTO_REPLY_HOURS,
-        locale: "en",
-      });
-
-      await tx.supportMessage.create({
-        data: {
-          conversationId: conversation.id,
-          senderId: adminReplySender.id,
-          senderRole: "ADMIN",
-          content: autoReplyMessage,
-        },
-      });
-
-      await tx.supportConversation.update({
-        where: { id: conversation.id },
-        data: {
-          lastMessageAt: new Date(),
-          lastMessagePreview: buildMessagePreview({ content: autoReplyMessage }),
-          customerUnreadCount: { increment: 1 },
-        },
-      });
-    });
-  } catch (error) {
-    reportServerError("support.customer_send_failed", { customerId }, error);
-    return { success: false, message: "Could not send your message. Please try again." };
-  }
-
+const customerPaths = (conversationId?: string) => {
   revalidatePath("/account/support");
-  return { success: true };
+  if (conversationId) revalidatePath(`/account/support/${conversationId}`);
+};
+const adminPaths = (conversationId?: string) => {
+  revalidatePath("/admin/support");
+  if (conversationId) revalidatePath(`/admin/support/${conversationId}`);
+};
+
+// ---- Customer ---------------------------------------------------------------------------------------------------------------
+
+/** Opens a new conversation: subject, category, optional own order, first message. Idempotent per `idempotencyKey`. */
+export async function createSupportConversationAction(raw: unknown): Promise<SupportResult<CreateResult>> {
+  const userId = await customerId();
+  if (!userId) return supportFail("FORBIDDEN");
+  if (limited("create", userId, RATE_LIMITS.SUPPORT_CREATE_PER_USER)) return supportFail("RATE_LIMITED");
+
+  const parsed = parseCreateConversationInput(asRecord(raw));
+  if (!parsed.ok) return supportFail("VALIDATION", { fieldErrors: parsed.fieldErrors });
+
+  const result = await createCustomerConversation(prisma, userId, parsed.data);
+  if (result.ok) {
+    customerPaths();
+    adminPaths();
+  }
+  return result;
 }
 
-/** Customer marks their conversation's Admin-authored messages read (does not touch adminUnreadCount). */
-export async function markCustomerConversationReadAction(): Promise<void> {
-  const customerId = await customerUserId();
-  if (!customerId) return;
+/** A customer reply in one of their own conversations. May reopen a RESOLVED one; never a CLOSED one. */
+export async function sendCustomerSupportMessageAction(raw: unknown): Promise<SupportResult<MessageResult>> {
+  const userId = await customerId();
+  if (!userId) return supportFail("FORBIDDEN");
+  if (limited("message", userId, RATE_LIMITS.SUPPORT_MESSAGE_PER_USER)) return supportFail("RATE_LIMITED");
 
-  const conversation = await prisma.supportConversation.findUnique({ where: { customerId }, select: { id: true } });
-  if (!conversation) return;
+  const parsed = parseReplyInput(asRecord(raw));
+  if (!parsed.ok) return supportFail("VALIDATION", { fieldErrors: parsed.fieldErrors });
 
-  await prisma.$transaction([
-    prisma.supportMessage.updateMany({
-      where: { conversationId: conversation.id, senderRole: "ADMIN", readAt: null },
-      data: { readAt: new Date() },
-    }),
-    prisma.supportConversation.update({ where: { id: conversation.id }, data: { customerUnreadCount: 0 } }),
-  ]);
+  const result = await sendCustomerMessage(prisma, userId, parsed.data);
+  if (result.ok) {
+    customerPaths(parsed.data.conversationId);
+    adminPaths(parsed.data.conversationId);
+  }
+  return result;
 }
 
-/**
- * Admin replies to a conversation. Any authorized Admin may reply to any
- * conversation (no per-conversation assignment), matching the existing
- * Admin Order Details access model. Silently no-ops for a missing
- * conversation ID, matching notification.actions.ts's ownership pattern.
- */
-export async function sendAdminReplyAction(formData: FormData): Promise<SupportActionState> {
-  const adminId = await adminUserId();
-  if (!adminId) return { success: false, message: "Not authorized." };
+/** Moves the customer's read cursor of one of their own conversations. Not audited, not notified. */
+export async function markCustomerSupportReadAction(raw: unknown): Promise<SupportResult<{ changed: boolean }>> {
+  const userId = await customerId();
+  if (!userId) return supportFail("FORBIDDEN");
+  if (limited("read", userId, RATE_LIMITS.SUPPORT_READ_PER_USER)) return supportFail("RATE_LIMITED");
 
-  const conversationId = conversationIdSchema.safeParse(formData.get("conversationId"));
-  if (!conversationId.success) return { success: false, message: "Invalid conversation." };
-
-  const parsed = supportMessageContentSchema.safeParse(formData.get("content"));
-  if (!parsed.success) return { success: false, message: parsed.error.issues[0]?.message ?? "Invalid message." };
-  const content = parsed.data;
+  const input = asRecord(raw);
+  const conversationId = parseConversationId(input.conversationId);
+  if (!conversationId) return supportFail("NOT_FOUND");
+  const upToSeq = typeof input.upToSeq === "number" && Number.isFinite(input.upToSeq) ? input.upToSeq : undefined;
 
   try {
-    const conversation = await prisma.supportConversation.findUnique({ where: { id: conversationId.data }, select: { id: true } });
-    if (!conversation) return { success: false, message: "Conversation not found." };
-
-    await prisma.$transaction([
-      prisma.supportMessage.create({
-        data: { conversationId: conversation.id, senderId: adminId, senderRole: "ADMIN", content },
-      }),
-      prisma.supportConversation.update({
-        where: { id: conversation.id },
-        // Replying to a CLOSED conversation reopens it — an explicit Admin
-        // action, not silent continuation (see item 13 in the Phase 8 brief).
-        data: { status: "OPEN", lastMessageAt: new Date(), lastMessagePreview: buildMessagePreview({ content }), customerUnreadCount: { increment: 1 } },
-      }),
-    ]);
-  } catch (error) {
-    reportServerError("support.admin_reply_failed", { adminId, conversationId: conversationId.data }, error);
-    return { success: false, message: "Could not send the reply. Please try again." };
+    const { changed } = await markCustomerRead(prisma, userId, conversationId, upToSeq);
+    if (changed) customerPaths(conversationId);
+    return { ok: true, data: { changed } };
+  } catch {
+    return supportFail("UNAVAILABLE");
   }
-
-  revalidatePath(`/admin/support/${conversationId.data}`);
-  revalidatePath("/admin/support");
-  return { success: true };
 }
 
-/** Admin marks one conversation's Customer-authored messages read (does not touch customerUnreadCount). */
-export async function markAdminConversationReadAction(formData: FormData): Promise<void> {
-  const adminId = await adminUserId();
-  if (!adminId) return;
+// ---- Administrator ----------------------------------------------------------------------------------------------------------
 
-  const conversationId = conversationIdSchema.safeParse(formData.get("conversationId"));
-  if (!conversationId.success) return;
+/** An administrator reply. Allowed while the conversation is OPEN or WAITING_FOR_CUSTOMER; RESOLVED/CLOSED must be reopened first. */
+export async function sendAdminSupportReplyAction(raw: unknown): Promise<SupportResult<MessageResult>> {
+  const adminId = await getAdminActorId();
+  if (!adminId) return supportFail("FORBIDDEN");
+  if (limited("admin-message", adminId, RATE_LIMITS.SUPPORT_ADMIN_MESSAGE_PER_USER)) return supportFail("RATE_LIMITED");
 
-  await prisma.$transaction([
-    prisma.supportMessage.updateMany({
-      where: { conversationId: conversationId.data, senderRole: "CUSTOMER", readAt: null },
-      data: { readAt: new Date() },
-    }),
-    prisma.supportConversation.update({ where: { id: conversationId.data }, data: { adminUnreadCount: 0 } }),
-  ]);
+  const parsed = parseReplyInput(asRecord(raw));
+  if (!parsed.ok) return supportFail("VALIDATION", { fieldErrors: parsed.fieldErrors });
 
-  revalidatePath("/admin/support");
+  const result = await sendAdminReply(prisma, adminId, parsed.data);
+  if (result.ok) {
+    adminPaths(parsed.data.conversationId);
+    customerPaths(parsed.data.conversationId);
+  }
+  return result;
 }
 
-/** Closes a conversation. A closed conversation stops accepting Admin-side replies from the UI until reopened. */
-export async function closeConversationAction(formData: FormData): Promise<void> {
-  const adminId = await adminUserId();
-  if (!adminId) return;
+/** An explicit, audited status change (resolve, close, reopen). A no-op change writes nothing and notifies nobody. */
+export async function changeSupportStatusAction(raw: unknown): Promise<SupportResult<StatusResult>> {
+  const adminId = await getAdminActorId();
+  if (!adminId) return supportFail("FORBIDDEN");
+  if (limited("status", adminId, RATE_LIMITS.SUPPORT_STATUS_PER_USER)) return supportFail("RATE_LIMITED");
 
-  const conversationId = conversationIdSchema.safeParse(formData.get("conversationId"));
-  if (!conversationId.success) return;
+  const parsed = parseStatusInput(asRecord(raw));
+  if (!parsed.ok) return supportFail("VALIDATION", { fieldErrors: parsed.fieldErrors });
 
-  await prisma.supportConversation.updateMany({ where: { id: conversationId.data }, data: { status: "CLOSED" } });
-  revalidatePath(`/admin/support/${conversationId.data}`);
-  revalidatePath("/admin/support");
+  const result = await changeConversationStatus(prisma, adminId, parsed.data.conversationId, parsed.data.to);
+  if (result.ok && result.data.changed) {
+    adminPaths(parsed.data.conversationId);
+    customerPaths(parsed.data.conversationId);
+  }
+  return result;
 }
 
-/** Explicit Admin-side reopen. Customers also implicitly reopen by sending a new message (see sendCustomerMessageAction). */
-export async function reopenConversationAction(formData: FormData): Promise<void> {
-  const adminId = await adminUserId();
-  if (!adminId) return;
+/** Moves the shared administrator read cursor. Not audited, not notified. */
+export async function markAdminSupportReadAction(raw: unknown): Promise<SupportResult<{ changed: boolean }>> {
+  const adminId = await getAdminActorId();
+  if (!adminId) return supportFail("FORBIDDEN");
+  if (limited("admin-read", adminId, RATE_LIMITS.SUPPORT_READ_PER_USER)) return supportFail("RATE_LIMITED");
 
-  const conversationId = conversationIdSchema.safeParse(formData.get("conversationId"));
-  if (!conversationId.success) return;
+  const input = asRecord(raw);
+  const conversationId = parseConversationId(input.conversationId);
+  if (!conversationId) return supportFail("NOT_FOUND");
+  const upToSeq = typeof input.upToSeq === "number" && Number.isFinite(input.upToSeq) ? input.upToSeq : undefined;
 
-  await prisma.supportConversation.updateMany({ where: { id: conversationId.data }, data: { status: "OPEN" } });
-  revalidatePath(`/admin/support/${conversationId.data}`);
-  revalidatePath("/admin/support");
+  const result = await markAdminRead(prisma, adminId, conversationId, upToSeq);
+  if (result.ok && result.data.changed) adminPaths(conversationId);
+  return result;
 }

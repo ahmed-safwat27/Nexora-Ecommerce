@@ -65,7 +65,7 @@ export function Card({
     <Component
       className={cn(
         "rounded-xl border bg-card p-4 sm:p-5",
-        hoverable && "transition-shadow hover:shadow-lg",
+        hoverable && "transition-shadow hover:shadow-popover",
         className
       )}
     >
@@ -155,36 +155,5 @@ export function CardFooter({
   );
 }
 
-/**
- * Badge component for consistent badge styling (NEW, sale, etc.)
- */
-export function Badge({
-  children,
-  variant = "default",
-  className,
-}: {
-  children: ReactNode;
-  variant?: "default" | "primary" | "secondary" | "accent" | "success" | "warning";
-  className?: string;
-}) {
-  const variants = {
-    default: "bg-muted text-muted-foreground",
-    primary: "bg-primary text-primary-foreground",
-    secondary: "bg-secondary text-secondary-foreground",
-    accent: "bg-accent text-accent-foreground",
-    success: "bg-success text-white",
-    warning: "bg-warning text-warning-foreground",
-  };
-
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium",
-        variants[variant],
-        className
-      )}
-    >
-      {children}
-    </span>
-  );
-}
+// Badge moved to components/ui/badge.tsx; re-exported so existing imports keep working.
+export { Badge } from "@/components/ui/badge";

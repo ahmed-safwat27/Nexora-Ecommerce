@@ -14,11 +14,19 @@
 // meantime.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { it } from "node:test";
+import { moneyToCents } from "../../lib/commerce/money";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
-it("checkout ignores a manipulated client-side price and uses the trusted DB price", { skip: !databaseUrl }, async () => {
+it("checkout ignores a manipulated client-side price and uses the trusted DB price", { skip: databaseUrl ? false : "TEST_DATABASE_URL is not set (PostgreSQL integration test)" }, async () => {
+  // `server-only` throws outside a Next.js server bundle; stub it the same way the sibling
+  // integration tests do, and point the app's own Prisma client at the isolated test database.
+  process.env.DATABASE_URL = databaseUrl;
+  const req = createRequire(__filename);
+  const serverOnly = req.resolve("server-only");
+  req.cache[serverOnly] = { id: serverOnly, filename: serverOnly, loaded: true, exports: {} } as never;
   const [{ Pool }, { PrismaPg }, { PrismaClient }, { buildTrustedCheckoutSummary }] = await Promise.all([
     import("pg"),
     import("@prisma/adapter-pg"),
@@ -55,7 +63,8 @@ it("checkout ignores a manipulated client-side price and uses the trusted DB pri
     // The trusted summary must reflect the real DB price (100.00), not the
     // manipulated client price (1.00), for both the line item and the
     // order subtotal — and must flag that a change occurred.
-    assert.equal(summary.items[0].price, "100.00");
+    // Prisma's Decimal#toString() drops trailing zeros ("100"), so compare the amount, not its spelling.
+    assert.equal(moneyToCents(summary.items[0].price), 10000);
     assert.equal(summary.items[0].lineTotal, "100.00");
     assert.equal(summary.subtotal, "100.00");
     assert.ok(summary.changes.length > 0, "expected a price-change warning to be recorded");
@@ -78,7 +87,7 @@ it("checkout ignores a manipulated client-side price and uses the trusted DB pri
   }
 });
 
-it("coupon usageLimit=1 is never exceeded under concurrent redemption", { skip: !databaseUrl }, async () => {
+it("coupon usageLimit=1 is never exceeded under concurrent redemption", { skip: databaseUrl ? false : "TEST_DATABASE_URL is not set (PostgreSQL integration test)" }, async () => {
   const [{ Pool }, { PrismaPg }, { PrismaClient }] = await Promise.all([
     import("pg"),
     import("@prisma/adapter-pg"),

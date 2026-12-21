@@ -6,14 +6,14 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 
 /**
  * Exercises the parts of Phase 7 that only a real database can verify:
- * the (userId, orderId, type) uniqueness guard, multi-admin fan-out with
+ * the (userId, dedupeKey) uniqueness guard (Phase 7 generalised the original (userId, orderId, type) guard; the intent is unchanged: one row per admin per order), multi-admin fan-out with
  * independent read state, and ownership isolation between two Admins.
  * Skipped (not failed) when TEST_DATABASE_URL is unset, matching
  * tests/integration/commerce-db.test.ts.
  */
 it(
   "creates one notification per admin, enforces the duplicate guard, and isolates ownership",
-  { skip: !databaseUrl },
+  { skip: databaseUrl ? false : "TEST_DATABASE_URL is not set (PostgreSQL integration test)" },
   async () => {
     const [{ Pool }, { PrismaPg }, { PrismaClient }] = await Promise.all([
       import("pg"),
@@ -60,7 +60,7 @@ it(
       // Multi-admin fan-out: every current ADMIN gets their own row for this order.
       const admins = await prisma.user.findMany({ where: { role: "ADMIN", id: { in: [adminAId, adminBId] } }, select: { id: true } });
       await prisma.notification.createMany({
-        data: admins.map((admin) => ({ userId: admin.id, orderId, type: "NEW_ORDER", title: "New order received", message: `Order ${order.orderNumber}` })),
+        data: admins.map((admin) => ({ userId: admin.id, orderId, type: "NEW_ORDER", audience: "ADMIN", resourceType: "ORDER", resourceId: orderId, dedupeKey: `order:${orderId}:new`, title: "New order received", message: `Order ${order.orderNumber}` })),
         skipDuplicates: true,
       });
       const allForOrder: Array<{ isRead: boolean }> = await prisma.notification.findMany({ where: { orderId } });
@@ -68,19 +68,19 @@ it(
       assert.deepEqual(allForOrder.map((n) => n.isRead).sort(), [false, false]);
 
       // Duplicate prevention: retried checkout / retried transaction / repeated
-      // polling can never create a second (userId, orderId, type) row.
+      // polling can never create a second (userId, dedupeKey) row.
       await prisma.notification.createMany({
-        data: admins.map((admin) => ({ userId: admin.id, orderId, type: "NEW_ORDER", title: "New order received", message: `Order ${order.orderNumber}` })),
+        data: admins.map((admin) => ({ userId: admin.id, orderId, type: "NEW_ORDER", audience: "ADMIN", resourceType: "ORDER", resourceId: orderId, dedupeKey: `order:${orderId}:new`, title: "New order received", message: `Order ${order.orderNumber}` })),
         skipDuplicates: true,
       });
       assert.equal(await prisma.notification.count({ where: { orderId } }), 2);
-      await assert.rejects(prisma.notification.create({ data: { userId: adminAId, orderId, type: "NEW_ORDER", title: "dup", message: "dup" } }));
+      await assert.rejects(prisma.notification.create({ data: { userId: adminAId, orderId, type: "NEW_ORDER", audience: "ADMIN", resourceType: "ORDER", resourceId: orderId, dedupeKey: `order:${orderId}:new`, title: "dup", message: "dup" } }));
 
       // Independent read state: Admin A marking their notification read must
       // not affect Admin B's notification for the same order.
       await prisma.notification.updateMany({ where: { orderId, userId: adminAId }, data: { isRead: true, readAt: new Date() } });
-      const adminARow = await prisma.notification.findUniqueOrThrow({ where: { userId_orderId_type: { userId: adminAId, orderId, type: "NEW_ORDER" } } });
-      const adminBRow = await prisma.notification.findUniqueOrThrow({ where: { userId_orderId_type: { userId: adminBId, orderId, type: "NEW_ORDER" } } });
+      const adminARow = await prisma.notification.findUniqueOrThrow({ where: { userId_dedupeKey: { userId: adminAId, dedupeKey: `order:${orderId}:new` } } });
+      const adminBRow = await prisma.notification.findUniqueOrThrow({ where: { userId_dedupeKey: { userId: adminBId, dedupeKey: `order:${orderId}:new` } } });
       assert.equal(adminARow.isRead, true);
       assert.equal(adminBRow.isRead, false);
 

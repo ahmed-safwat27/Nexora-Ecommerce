@@ -7,9 +7,16 @@ import type { Prisma } from "@/lib/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 import { env } from "@/lib/env";
 import { parseProduct, parseProducts, slugSchema } from "@/lib/validators";
-import type { CatalogQuery } from "@/lib/catalog-utils";
+import { NEWEST_ORDER, rankProductIdsByPrice } from "@/lib/catalog-query";
+import {
+  CATALOG_PAGE_SIZE,
+  clampPage,
+  getPageOffset,
+  getTotalPages,
+  type CatalogQuery,
+} from "@/lib/catalog-utils";
 
-export const CATALOG_PAGE_SIZE = 12;
+export { CATALOG_PAGE_SIZE };
 
 /**
  * Tags for the public catalog data cache below. The root layout calls
@@ -82,7 +89,7 @@ const publicWhere = {
 
 const getLatestProductsCached = unstable_cache(
   async () => {
-    const data = await prisma.product.findMany({ where: publicWhere, take: env.LATEST_PRODUCTS_LIMIT, orderBy: { createdAt: "desc" }, include: publicProductInclude });
+    const data = await prisma.product.findMany({ where: publicWhere, take: env.LATEST_PRODUCTS_LIMIT, orderBy: NEWEST_ORDER, include: publicProductInclude });
     return data.map(toCatalogProduct);
   },
   ["latest-products"],
@@ -122,9 +129,8 @@ const getActiveCategoriesCached = unstable_cache(
   { tags: [CATEGORIES_CACHE_TAG], revalidate: CATALOG_CACHE_REVALIDATE_SECONDS },
 );
 
-export async function getCatalogProducts(query: CatalogQuery) {
-  await connection();
-  const where: Prisma.ProductWhereInput = {
+function buildCatalogWhere(query: CatalogQuery): Prisma.ProductWhereInput {
+  return {
     ...publicWhere,
     ...(query.category ? { category: { slug: query.category, status: "ACTIVE" } } : {}),
     ...(query.q ? { OR: [
@@ -135,20 +141,53 @@ export async function getCatalogProducts(query: CatalogQuery) {
       { variants: { some: { sku: { contains: query.q, mode: "insensitive" } } } },
     ] } : {}),
   };
-  const orderBy: Prisma.ProductOrderByWithRelationInput = query.sort === "price-low" ? { price: "asc" } : query.sort === "price-high" ? { price: "desc" } : query.sort === "rating" ? { rating: "desc" } : { createdAt: "desc" };
-  const totalProducts = await prisma.product.count({ where });
-  const totalPages = Math.max(1, Math.ceil(totalProducts / CATALOG_PAGE_SIZE));
-  const page = Math.min(query.page, totalPages);
+}
+
+/**
+ * Total matching products for a catalog query: one indexed `count`, no rows.
+ * Pages use it to decide an out-of-range redirect *before* they start
+ * streaming (a redirect after a Suspense fallback is only a 200 + meta
+ * refresh). Uses the same `where` as `getCatalogProducts`.
+ */
+export async function countCatalogProducts(query: CatalogQuery): Promise<number> {
+  await connection();
+  return prisma.product.count({ where: buildCatalogWhere(query) });
+}
+
+export async function getCatalogProducts(query: CatalogQuery) {
+  await connection();
+  const where = buildCatalogWhere(query);
   // Search results themselves aren't cached here: the query-string surface
   // (q × category × sort × page) makes for a huge, mostly-single-use key
   // space with little reuse, unlike the fixed handful of catalog reads
   // below. The active-categories side of this Promise.all is the one part
   // that repeats identically across every catalog/search request, so it
   // reuses the same cache as `getActiveCategories`.
-  const [products, categories] = await Promise.all([
-    prisma.product.findMany({ where, orderBy, skip: (page - 1) * CATALOG_PAGE_SIZE, take: CATALOG_PAGE_SIZE, include: publicProductInclude }),
-    getActiveCategoriesCached(),
-  ]);
+  const categoriesPromise = getActiveCategoriesCached();
+  let products: CatalogRecord[];
+  let totalProducts: number;
+  let page: number;
+
+  if (query.sort === "price-low" || query.sort === "price-high") {
+    // The storefront price is the cheapest *purchasable* variant, which
+    // Postgres can't order by through a filtered relation. Rank the
+    // matching ids in code (with an id tie-break), then load just the
+    // requested page. Only id/date/variant price+stock are read for ranking.
+    const orderedIds = await rankProductIdsByPrice(prisma, where, query.sort === "price-low" ? "asc" : "desc");
+    totalProducts = orderedIds.length;
+    page = clampPage(query.page, getTotalPages(totalProducts));
+    const offset = getPageOffset(page);
+    const pageIds = orderedIds.slice(offset, offset + CATALOG_PAGE_SIZE);
+    const rows = pageIds.length ? await prisma.product.findMany({ where: { id: { in: pageIds } }, include: publicProductInclude }) : [];
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    products = pageIds.flatMap((id) => byId.get(id) ?? []);
+  } else {
+    totalProducts = await prisma.product.count({ where });
+    page = clampPage(query.page, getTotalPages(totalProducts));
+    products = await prisma.product.findMany({ where, orderBy: NEWEST_ORDER, skip: getPageOffset(page), take: CATALOG_PAGE_SIZE, include: publicProductInclude });
+  }
+  const categories = await categoriesPromise;
+  const totalPages = getTotalPages(totalProducts);
   return { products: parseProducts(products.map(toCatalogProduct)), categories, page, totalPages, totalProducts };
 }
 
@@ -157,7 +196,7 @@ const getRelatedProductsCached = unstable_cache(
     const data = await prisma.product.findMany({
       where: { ...publicWhere, slug: { not: excludeSlug }, category: { slug: categorySlug, status: "ACTIVE" } },
       take: 4,
-      orderBy: { createdAt: "desc" },
+      orderBy: NEWEST_ORDER,
       include: publicProductInclude,
     });
     return data.map(toCatalogProduct);
@@ -173,7 +212,7 @@ export async function getRelatedProducts(categorySlug: string, excludeSlug: stri
 
 const getFeaturedProductsCached = unstable_cache(
   async () => {
-    const products = await prisma.product.findMany({ where: { ...publicWhere, isFeatured: true }, orderBy: { createdAt: "desc" }, take: 4, include: publicProductInclude });
+    const products = await prisma.product.findMany({ where: { ...publicWhere, isFeatured: true }, orderBy: NEWEST_ORDER, take: 4, include: publicProductInclude });
     return products.map(toCatalogProduct);
   },
   ["featured-products"],

@@ -1,19 +1,22 @@
 import type { Metadata } from "next";
 
 import { AuthShell } from "@/components/auth/auth-shell";
+import { getTranslations } from "@/lib/i18n";
+import { getLocale } from "@/lib/i18n-server";
 
-export const metadata: Metadata = {
-  title: "Authentication error",
-};
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: getTranslations(await getLocale()).authErrorTitle };
+}
 
-export default function AuthErrorPage() {
+export default async function AuthErrorPage() {
+  const t = getTranslations(await getLocale());
   return (
     <AuthShell
-      title="Authentication issue"
-      description="We could not complete that sign-in request. Please try again."
+      title={t.authIssue}
+      description={t.authIssueDescription}
     >
       <p className="text-sm text-muted-foreground">
-        If the problem continues, return to the home page and try signing in again.
+        {t.authIssueHint}
       </p>
     </AuthShell>
   );

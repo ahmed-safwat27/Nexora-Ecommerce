@@ -37,3 +37,65 @@
   font-size: 1.5rem;
   font-weight: 700;
 }
+
+/* ---------------------------------------------------------------------
+ * Typography roles (Phase 3A). Font families come from the role variables
+ * in globals.css, so adding the licensed Latin fonts later changes nothing
+ * here. Tracking is a variable that html[lang="ar"] zeroes.
+ * Existing pages are not migrated in 3A; new work should use these.
+ * ------------------------------------------------------------------- */
+@utility type-display {
+  font-family: var(--font-display);
+  font-size: clamp(2.5rem, 6vw, 4.5rem);
+  font-weight: 900;
+  line-height: var(--leading-display);
+  letter-spacing: var(--tracking-display);
+}
+
+@utility type-page {
+  font-family: var(--font-display);
+  font-size: clamp(2rem, 4vw, 3rem);
+  font-weight: 900;
+  line-height: var(--leading-heading);
+  letter-spacing: -0.02em;
+}
+
+@utility type-section {
+  font-family: var(--font-display);
+  font-size: clamp(1.5rem, 2.5vw, 1.875rem);
+  font-weight: 700;
+  line-height: var(--leading-heading);
+}
+
+@utility type-body {
+  font-size: 1rem;
+  line-height: 1.75;
+}
+
+@utility type-secondary {
+  font-size: 0.875rem;
+  line-height: 1.5rem;
+  color: var(--muted-foreground);
+}
+
+@utility type-caption {
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  color: var(--muted-foreground);
+}
+
+@utility type-eyebrow {
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1rem;
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-eyebrow);
+  color: var(--primary-text);
+}
+
+@utility type-meta {
+  font-family: var(--font-technical);
+  font-size: 0.75rem;
+  line-height: 1rem;
+  color: var(--muted-foreground);
+}

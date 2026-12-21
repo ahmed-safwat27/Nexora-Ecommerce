@@ -1,55 +1,27 @@
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
-import { SUPPORT_MESSAGE_PAGE_SIZE } from "@/lib/support";
+import { consumeRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import { NO_STORE } from "@/lib/support/http";
+import { countCustomerUnreadConversations } from "@/lib/support/queries";
+import { isUuidString } from "@/lib/support/validation";
 
-// Touches Postgres via Prisma, same requirement as app/api/search/route.ts
-// and app/api/admin/notifications/route.ts.
+// Touches Postgres via Prisma, same requirement as app/api/search/route.ts.
 export const runtime = "nodejs";
 
 /**
- * Backs the customer support panel's poll (see
- * components/support/customer-support-panel.tsx). Always scoped to the
- * signed-in customer's own conversation via `customerId: session.user.id`
- * — there is no conversation ID accepted from the client, so this endpoint
- * can never be used to read another customer's messages (IDOR-safe by
- * construction, not by an ownership check that could be forgotten).
- *
- * `before` (a message `createdAt` ISO string) pages further into history;
- * omitted on the initial load, which returns the most recent page.
+ * Customer badge: how many of the signed-in customer's conversations have a support reply they have not opened yet (capped).
+ * Always scoped to the session user; no id is accepted from the client. One indexed, capped count per call (the badge polls once a
+ * minute and only while the tab is visible).
  */
-export async function GET(request: Request) {
+export async function GET() {
   const session = await auth();
-  if (!session?.user?.id) return new Response("Unauthorized", { status: 401 });
+  const userId = session?.user?.id;
+  if (!isUuidString(userId)) return new Response("Unauthorized", { status: 401, headers: NO_STORE });
 
-  const { searchParams } = new URL(request.url);
-  const before = searchParams.get("before");
-  const beforeDate = before ? new Date(before) : null;
-  if (before && (!beforeDate || Number.isNaN(beforeDate.getTime()))) {
-    return new Response("Invalid cursor", { status: 400 });
+  if (!consumeRateLimit(`support:read:${userId}`, RATE_LIMITS.SUPPORT_READ_PER_USER).allowed) {
+    return new Response("Too many requests", { status: 429, headers: NO_STORE });
   }
 
-  const conversation = await prisma.supportConversation.findUnique({
-    where: { customerId: session.user.id },
-    select: { id: true, status: true, customerUnreadCount: true },
-  });
-
-  if (!conversation) {
-    return Response.json({ conversation: null, messages: [], hasMore: false });
-  }
-
-  const rows = await prisma.supportMessage.findMany({
-    where: { conversationId: conversation.id, ...(beforeDate ? { createdAt: { lt: beforeDate } } : {}) },
-    orderBy: { createdAt: "desc" },
-    take: SUPPORT_MESSAGE_PAGE_SIZE + 1,
-    select: { id: true, content: true, senderRole: true, createdAt: true, readAt: true },
-  });
-
-  const hasMore = rows.length > SUPPORT_MESSAGE_PAGE_SIZE;
-  const messages = rows.slice(0, SUPPORT_MESSAGE_PAGE_SIZE).reverse();
-
-  return Response.json({
-    conversation: { id: conversation.id, status: conversation.status, unreadCount: conversation.customerUnreadCount },
-    messages,
-    hasMore,
-  });
+  const unreadConversations = await countCustomerUnreadConversations(prisma, userId);
+  return Response.json({ unreadConversations }, { headers: NO_STORE });
 }

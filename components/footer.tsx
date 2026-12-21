@@ -1,53 +1,64 @@
 import Link from "next/link";
 import { APP_NAME } from "@/lib/constants";
+import { getLocale } from "@/lib/i18n-server";
+import { getTranslations } from "@/lib/i18n";
 
-export default function Footer() {
+// All colors come from the Phase 3A footer tokens, so the footer stays dark in
+// both themes. Links keep a comfortable hit area (py-1) and a visible focus ring.
+const linkClass =
+  "inline-block rounded-sm py-1 text-base text-footer-link transition-colors duration-(--duration-fast) hover:text-footer-link-hover focus-visible:outline-footer-ring";
+const headingClass = "text-sm font-semibold uppercase tracking-[0.14em] text-footer-muted";
+
+export default async function Footer() {
+  const t = getTranslations(await getLocale());
+  const groups = [
+    {
+      id: "footer-explore",
+      title: t.footerExplore,
+      links: [
+        { href: "/search", label: t.footerShopAll },
+        { href: "/categories", label: t.footerCategories },
+        { href: "/cart", label: t.footerCart },
+      ],
+    },
+    {
+      id: "footer-account",
+      title: t.footerAccount,
+      links: [
+        { href: "/account/orders", label: t.footerOrders },
+        { href: "/account/profile", label: t.footerProfile },
+      ],
+    },
+  ];
+
   return (
-    <footer className="mt-16 border-t border-white/10 bg-[#0d0d0f] text-white">
-      <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-10">
-        <div className="grid gap-10 md:grid-cols-[1.5fr_0.8fr_0.8fr] md:items-start">
-          <div className="space-y-5">
-            <p className="text-4xl font-black tracking-[-0.08em] sm:text-5xl">NEXORA</p>
-            <p className="max-w-md text-base leading-7 text-zinc-300">
-              Expressive, useful objects for everyday life—presented with clarity, not noise.
-            </p>
+    <footer className="mt-16 border-t border-footer-border bg-footer text-footer-foreground">
+      <div className="mx-auto w-full max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
+        <div className="grid gap-10 sm:grid-cols-2 lg:grid-cols-[1.6fr_1fr_1fr] lg:gap-12">
+          <div className="space-y-4 sm:col-span-2 lg:col-span-1">
+            <p lang="en" className="text-4xl font-black tracking-[-0.08em] sm:text-5xl">NEXORA</p>
+            <p className="max-w-md text-base leading-7 text-footer-muted">{t.footerTagline}</p>
           </div>
 
-          <div>
-            <h2 className="text-lg font-semibold text-white">Explore</h2>
-            <nav className="mt-4 flex flex-col items-start gap-3 text-base text-zinc-300">
-              <Link href="/search" className="transition hover:text-white">
-                Shop all
-              </Link>
-              <Link href="/categories" className="transition hover:text-white">
-                Categories
-              </Link>
-              <Link href="/cart" className="transition hover:text-white">
-                Cart
-              </Link>
+          {groups.map((group) => (
+            <nav key={group.id} aria-labelledby={group.id}>
+              <h2 id={group.id} className={headingClass}>{group.title}</h2>
+              <ul className="mt-3 flex flex-col items-start">
+                {group.links.map((link) => (
+                  <li key={link.href}>
+                    <Link href={link.href} className={linkClass}>{link.label}</Link>
+                  </li>
+                ))}
+              </ul>
             </nav>
-          </div>
-
-          <div>
-            <h2 className="text-lg font-semibold text-white">Account</h2>
-            <nav className="mt-4 flex flex-col items-start gap-3 text-base text-zinc-300">
-              <Link href="/account/orders" className="transition hover:text-white">
-                Orders
-              </Link>
-              <Link href="/account/profile" className="transition hover:text-white">
-                Profile
-              </Link>
-            </nav>
-          </div>
+          ))}
         </div>
       </div>
 
-      <div className="border-t border-white/10 bg-[#0b0b0d]">
-        <div className="mx-auto flex w-full max-w-7xl flex-col gap-2 px-4 py-4 text-sm text-zinc-400 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
-          <p>
-            &copy; {new Date().getFullYear()} {APP_NAME}.
-          </p>
-          <p>Designed for everyday expression.</p>
+      <div className="border-t border-footer-border bg-footer-bottom">
+        <div className="mx-auto flex w-full max-w-7xl flex-col gap-2 px-4 py-4 text-sm text-footer-muted sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
+          <p>&copy; {new Date().getFullYear()} {APP_NAME}.</p>
+          <p>{t.designedForEveryday}</p>
         </div>
       </div>
     </footer>

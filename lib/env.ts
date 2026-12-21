@@ -1,5 +1,5 @@
 import "server-only";
-import { z } from "zod";
+import { z } from "@/lib/zod";
 
 const optionalSecret = z.preprocess((value) => value === "" ? undefined : value, z.string().trim().min(1).optional());
 const optionalPositiveInteger = z.preprocess((value) => value === "" ? undefined : value, z.coerce.number().int().positive().optional());
@@ -65,6 +65,8 @@ const envSchema = z
     for (const key of ["PAYMOB_SECRET_KEY", "PAYMOB_PUBLIC_KEY", "PAYMOB_HMAC_SECRET", "PAYMOB_INTEGRATION_ID"] as const) {
       if (!data[key]) ctx.addIssue({ code: "custom", path: [key], message: `${key} is required when PAYMENT_PROVIDER=PAYMOB` });
     }
+    // Credentials are sent to this address, so it must be HTTPS. Failing at startup is safer than failing on the first payment.
+    if (!data.PAYMOB_BASE_URL.startsWith("https://")) ctx.addIssue({ code: "custom", path: ["PAYMOB_BASE_URL"], message: "PAYMOB_BASE_URL must use HTTPS when PAYMENT_PROVIDER=PAYMOB" });
   });
 
 function loadEnv() {

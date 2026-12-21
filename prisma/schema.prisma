@@ -23,7 +23,7 @@ model Product {
   isFeatured       Boolean       @default(false)
   banner           String?
   createdAt        DateTime      @default(now())
-  updatedAt        DateTime      @updatedAt
+  updatedAt        DateTime      @default(now()) @updatedAt
 
   category      Category         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   productImages ProductImage[]
@@ -56,7 +56,7 @@ model Category {
   description String?
   status      CatalogStatus @default(ACTIVE)
   createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
+  updatedAt   DateTime      @default(now()) @updatedAt
   products    Product[]
 
   @@index([status, name])
@@ -88,7 +88,7 @@ model ProductVariant {
   status                VariantStatus          @default(ACTIVE)
   isDefault             Boolean                @default(false)
   createdAt             DateTime               @default(now())
-  updatedAt             DateTime               @updatedAt
+  updatedAt             DateTime               @default(now()) @updatedAt
   product               Product                @relation(fields: [productId], references: [id], onDelete: Cascade)
   inventoryTransactions InventoryTransaction[]
 
@@ -110,15 +110,65 @@ model User {
   createdAt      DateTime  @default(now()) @db.Timestamp(6)
   updatedAt      DateTime  @updatedAt
 
-  account               Account[]
-  session               Session[]
-  carts                 Cart[]
-  orders                Order[]
-  inventoryTransactions InventoryTransaction[] @relation("InventoryActor")
-  adminAuditEvents      AdminAuditEvent[]      @relation("AdminAuditActor")
-  notifications         Notification[]         @relation("NotificationRecipient")
-  supportConversation   SupportConversation?    @relation("SupportConversationCustomer")
-  supportMessages       SupportMessage[]        @relation("SupportMessageSender")
+  account                Account[]
+  session                Session[]
+  carts                  Cart[]
+  orders                 Order[]
+  inventoryTransactions  InventoryTransaction[]  @relation("InventoryActor")
+  adminAuditEvents       AdminAuditEvent[]       @relation("AdminAuditActor")
+  notifications          Notification[]          @relation("NotificationRecipient")
+  notificationPreference NotificationPreference? @relation("NotificationPreferenceOwner")
+  supportConversations   SupportConversation[]   @relation("SupportConversationCustomer")
+  supportMessages        SupportMessage[]        @relation("SupportMessageSender")
+  addresses              Address[]
+
+  // Phase 6 (Admin Core): reconciliation workflow actors and recorded refunds.
+  reconciliationLinked   PaymentReconciliationCase[] @relation("ReconciliationLinkedBy")
+  reconciliationReviewed PaymentReconciliationCase[] @relation("ReconciliationReviewedBy")
+  reconciliationResolved PaymentReconciliationCase[] @relation("ReconciliationResolvedBy")
+  recordedRefunds        PaymentRefundRecord[]       @relation("RefundRecordedBy")
+  openedRefundOperations PaymentRefundOperation[]    @relation("RefundOperationOpenedBy")
+  // Track B / AI-1: back-relation only (no column on "User"). Owner-deletion cascades to AI conversations.
+  aiConversations        AiConversation[]
+}
+
+/// Customer address book (Phase 4D). One row per saved address, always owned by exactly one
+/// user. Historical orders deliberately have NO relation to this table: `Order.shippingAddress`
+/// stays an immutable JSON snapshot, so editing or deleting an address never changes the past.
+///
+/// Database rules that Prisma cannot express live as raw SQL in
+/// prisma/migrations/20261128090000_add_address_book/migration.sql and MUST be preserved by every
+/// later migration (a `prisma migrate dev` diff must never drop them; see docs/address-book.md):
+///   - partial unique index "Address_one_default_per_user" (at most one default per user; NOT a
+///     compound unique on (userId, isDefault), which would also cap users at one non-default row)
+///   - CHECK "Address_coordinates_pair_check": latitude and longitude are both set or both null
+///   - CHECK "Address_latitude_range_check" / "Address_longitude_range_check": finite, in range
+///   - CHECK "Address_map_metadata_requires_pin_check": formattedAddress/placeId only with a pin
+///   - CHECK "Address_required_text_not_blank_check" / "Address_label_not_blank_check"
+model Address {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String   @db.Uuid
+  /// User-chosen name such as "Home" or "Work". NULL means "no label": the UI shows a localized
+  /// fallback; no language-specific fallback text is ever stored.
+  label            String?  @db.VarChar(40)
+  fullName         String   @db.VarChar(100)
+  address          String   @db.VarChar(200)
+  city             String   @db.VarChar(100)
+  postalCode       String   @db.VarChar(20)
+  country          String   @db.VarChar(100)
+  phone            String?  @db.VarChar(20)
+  latitude         Float?   @db.DoublePrecision
+  longitude        Float?   @db.DoublePrecision
+  formattedAddress String?  @db.VarChar(300)
+  placeId          String?  @db.VarChar(300)
+  isDefault        Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Address list per user, most recently updated first (also serves the userId foreign key).
+  @@index([userId, updatedAt(sort: Desc)])
 }
 
 enum OrderStatus {
@@ -166,6 +216,7 @@ enum InventoryReason {
   CORRECTION
   RETURN
   MANUAL_ADJUSTMENT
+  SALE
 }
 
 model Account {
@@ -227,6 +278,11 @@ model Cart {
 
   @@unique([userId], map: "cart_user_id_key")
   @@unique([sessionCartId], map: "cart_session_cart_id_key")
+  // Pre-existing plain indexes created by 20260810100309_add_cart. They are redundant with the unique indexes above (added
+  // later by 20260814214100_cart_identity_constraints) but are declared here so the schema matches the database and a future
+  // `prisma migrate dev` cannot silently drop them. Dropping them is a separate, reviewed decision (docs/phase9-database-verification.md).
+  @@index([userId], map: "Cart_userId_idx")
+  @@index([sessionCartId], map: "Cart_sessionCartId_idx")
 }
 
 model Order {
@@ -254,6 +310,8 @@ model Order {
   items         OrderItem[]
   payments      Payment[]
   notifications Notification[]
+  /// Phase 8: support conversations the customer linked to this order. SET NULL on delete, so removing an order never removes support history.
+  supportConversations SupportConversation[] @relation("SupportConversationOrder")
 
   @@unique([userId, checkoutKey])
   @@index([userId, createdAt])
@@ -284,23 +342,26 @@ model OrderItem {
 }
 
 model Payment {
-  id                  String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orderId             String          @db.Uuid
+  id                  String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId             String                      @db.Uuid
   provider            PaymentProvider
   method              PaymentMethod
-  status              PaymentStatus   @default(PENDING)
-  amount              Decimal         @db.Decimal(12, 2)
-  currency            String          @db.VarChar(3)
-  providerPaymentId   String?         @unique
+  status              PaymentStatus               @default(PENDING)
+  amount              Decimal                     @db.Decimal(12, 2)
+  currency            String                      @db.VarChar(3)
+  providerPaymentId   String?                     @unique
   idempotencyKey      String
   checkoutUrl         String?
   initiationStartedAt DateTime?
   failureReason       String?
   paidAt              DateTime?
-  createdAt           DateTime        @default(now())
-  updatedAt           DateTime        @updatedAt
-  order               Order           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  createdAt           DateTime                    @default(now())
+  updatedAt           DateTime                    @default(now()) @updatedAt
+  order               Order                       @relation(fields: [orderId], references: [id], onDelete: Restrict)
   events              PaymentEvent[]
+  refundRecords       PaymentRefundRecord[]
+  refundOperations    PaymentRefundOperation[]
+  reconciliationCases PaymentReconciliationCase[]
 
   @@unique([orderId, idempotencyKey])
   @@index([orderId, createdAt])
@@ -334,7 +395,7 @@ model Coupon {
   usedCount       Int          @default(0)
   isActive        Boolean      @default(true)
   createdAt       DateTime     @default(now())
-  updatedAt       DateTime     @updatedAt
+  updatedAt       DateTime     @default(now()) @updatedAt
 
   @@index([isActive, startsAt, expiresAt])
 }
@@ -362,7 +423,7 @@ model AdminAuditEvent {
   action       String
   resourceType String
   resourceId   String
-  metadata     Json?    @db.Json
+  metadata     Json?    @db.JsonB
   createdAt    DateTime @default(now())
   actor        User     @relation("AdminAuditActor", fields: [actorId], references: [id], onDelete: Restrict)
 
@@ -370,55 +431,123 @@ model AdminAuditEvent {
   @@index([actorId, createdAt])
 }
 
-// Phase 7: Admin new-order notifications. Kept intentionally minimal — one
-// notification type today (NEW_ORDER), one row per (Admin, Order, type).
-// The unique constraint below is the idempotency guard: repeated checkout
-// retries, retried transactions, and repeated polling can never create a
-// second notification for the same admin/order/type combination.
+// Phase 7 (Notifications). In-app notifications for two separate audiences. A row belongs to ONE recipient and ONE audience;
+// an administrator who is also a customer has rows in both audiences and each is read through its own endpoint.
+//
+// Identity and idempotency: `dedupeKey` is derived on the server from the committed business event (see
+// lib/notifications/definitions.ts), never random and never client-supplied. UNIQUE (userId, dedupeKey) with
+// INSERT ... ON CONFLICT DO NOTHING makes every emit idempotent, including under concurrent workers and webhook redelivery.
+//
+// Content: `type` + `params` (typed, validated before write, contain no personal data) are the source of truth and are
+// rendered in the recipient's language when read. `title`/`message` are a canonical English snapshot only.
+//
+// Database rules Prisma cannot express live as raw SQL in
+// prisma/migrations/20261216091000_notification_infrastructure/migration.sql and MUST be preserved by every later migration:
+//   - partial index "Notification_unread_idx" ("userId", "audience") WHERE "isRead" = false
+//   - CHECK constraints Notification_audience_type_check, _resource_check, _dedupe_key_check, _params_object_check
 enum NotificationType {
   NEW_ORDER
+  ORDER_PLACED
+  ORDER_STATUS_CHANGED
+  PAYMENT_CONFIRMED
+  PAYMENT_FAILED
+  PAYMENT_CANCELLED
+  COD_COLLECTED
+  REFUND_RECORDED
+  LOW_STOCK
+  OUT_OF_STOCK
+  RECONCILIATION_REQUIRED
+  // Phase 8 (Customer Support)
+  SUPPORT_MESSAGE_RECEIVED
+  SUPPORT_REPLY_RECEIVED
+  SUPPORT_STATUS_CHANGED
+}
+
+enum NotificationAudience {
+  CUSTOMER
+  ADMIN
+}
+
+enum NotificationResourceType {
+  ORDER
+  PRODUCT_VARIANT
+  RECONCILIATION_CASE
+  SUPPORT_CONVERSATION
 }
 
 model Notification {
-  id        String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId    String           @db.Uuid
-  orderId   String           @db.Uuid
-  type      NotificationType
-  title     String
-  message   String
-  isRead    Boolean          @default(false)
-  readAt    DateTime?
-  createdAt DateTime         @default(now())
+  id           String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId       String                   @db.Uuid
+  audience     NotificationAudience
+  type         NotificationType
+  /// Related order, when there is one (cascade cleanup and order lookups). For an ORDER resource it equals `resourceId`.
+  orderId      String?                  @db.Uuid
+  resourceType NotificationResourceType
+  resourceId   String                   @db.Uuid
+  dedupeKey    String
+  params       Json                     @default("{}") @db.JsonB
+  /// Canonical English snapshot. Display always re-renders from `type` + `params` in the viewer's language.
+  title        String
+  message      String
+  isRead       Boolean                  @default(false)
+  readAt       DateTime?
+  createdAt    DateTime                 @default(now())
 
-  user  User  @relation("NotificationRecipient", fields: [userId], references: [id], onDelete: Cascade)
-  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user  User   @relation("NotificationRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  order Order? @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
-  // Duplicate-prevention rule: Admin + Order + Notification Type.
-  @@unique([userId, orderId, type])
-  // Unread notifications per Admin (bell badge/list), most-recent first.
-  @@index([userId, isRead, createdAt])
-  // Recent notifications per Admin regardless of read state.
-  @@index([userId, createdAt])
-  // Related-order lookup (e.g. cascading cleanup, admin order view).
+  // Idempotency: one notification per recipient per event.
+  @@unique([userId, dedupeKey])
+  // List (keyset pagination, newest first) for one recipient and audience.
+  @@index([userId, audience, createdAt(sort: Desc), id(sort: Desc)])
+  // Retention purge scans by age.
+  @@index([createdAt])
+  // Related-order lookup (cascading cleanup).
   @@index([orderId])
 }
 
-// Phase 8: Customer <-> Admin support messaging.
+/// Customer notification preferences (Phase 7). One optional category; essential notifications (payments, refunds,
+/// cancellations) have no switch. No row means "all on".
+model NotificationPreference {
+  userId       String   @id @db.Uuid
+  orderUpdates Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user User @relation("NotificationPreferenceOwner", fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// Phase 8: Customer <-> Admin human support. (The pre-Phase-7 numbering labelled the first, single-thread version of these
+// models "Phase 8"; this is the owner-sequence Phase 8. See docs/customer-support.md.)
 //
-// One conversation per customer (`customerId` is unique) — the smallest
-// model that satisfies "create or continue a conversation". A closed
-// conversation is reopened in place (status flips back to OPEN) rather than
-// spawning a second row, so history always lives in a single thread per
-// customer and admin conversation lookups never have to fan out across
-// several rows for the same customer.
+// A customer has MANY conversations (the Phase 7 baseline's one-thread-per-customer unique index was dropped), each with a
+// subject, a category and an optional related order, and a four-state lifecycle enforced on the server
+// (lib/support/state-machine.ts):
+//   OPEN                  waiting for support
+//   WAITING_FOR_CUSTOMER  support replied; waiting for the customer
+//   RESOLVED              support considers it solved; a customer reply reopens it
+//   CLOSED                finished; only an administrator can reopen it
 //
-// `customerUnreadCount` / `adminUnreadCount` are maintained by the actions
-// in lib/actions/support.actions.ts (incremented when a message is sent,
-// zeroed when the corresponding side marks the conversation read) so the
-// admin conversation list and customer badge can render counts without an
-// aggregate query over SupportMessage on every page view.
+// Messages are APPEND-ONLY and carry a per-conversation sequence number `seq` (1, 2, 3, ...) assigned under a row lock on the
+// conversation, so ordering, paging and read state never depend on clocks. Read state is a CURSOR per side, not a flag per
+// message: the customer has unread messages iff `lastAdminSeq > customerReadSeq`; support has unread messages iff
+// `lastCustomerSeq > adminReadSeq`. All administrators share one read cursor (there is a single ADMIN role and no assignment).
+// `customerUnreadCount`, `adminUnreadCount` and `SupportMessage.readAt` are LEGACY columns from the baseline: kept so the
+// migration is additive and reversible, no longer written or read.
+//
+// Database rules Prisma cannot express live as raw SQL in
+// prisma/migrations/20261217091000_support_customer_conversations/migration.sql and MUST be preserved by every later migration
+// (a `prisma migrate dev` diff must never drop them):
+//   - partial indexes "SupportConversation_admin_unread_idx" (WHERE "lastCustomerSeq" > "adminReadSeq") and
+//     "SupportConversation_customer_unread_idx" (WHERE "lastAdminSeq" > "customerReadSeq")
+//   - CHECK "SupportConversation_subject_check", "SupportConversation_seq_check" (cursors never pass the last message)
+//   - CHECK "SupportMessage_content_not_blank_check", "SupportMessage_idempotency_pair_check"
+//   - trigger "SupportMessage_append_only" (a stored message's text, author, role, time, order and identity cannot change)
+//   - Notification_audience_type_check / Notification_resource_check were REPLACED to admit the three support types.
 enum SupportConversationStatus {
   OPEN
+  WAITING_FOR_CUSTOMER
+  RESOLVED
   CLOSED
 }
 
@@ -427,26 +556,50 @@ enum SupportSenderRole {
   ADMIN
 }
 
+enum SupportCategory {
+  ORDER
+  PAYMENT
+  PRODUCT
+  DELIVERY
+  ACCOUNT
+  OTHER
+}
+
 model SupportConversation {
   id                  String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  customerId          String                    @unique @db.Uuid
+  customerId          String                    @db.Uuid
+  /// Null only for conversations created before Phase 8 (shown with a localized default title).
+  subject             String?                   @db.VarChar(120)
+  category            SupportCategory           @default(OTHER)
+  /// Optional order the customer chose; ownership is resolved on the server at creation. SET NULL if the order is ever removed.
+  relatedOrderId      String?                   @db.Uuid
   status              SupportConversationStatus @default(OPEN)
   lastMessageAt       DateTime                  @default(now())
   lastMessagePreview  String?
-  // Messages from ADMIN not yet read by the customer.
+  /// LEGACY (pre-Phase-8 denormalized counters). Not written or read any more; see the comment above the enums.
   customerUnreadCount Int                       @default(0)
-  // Messages from CUSTOMER not yet read by any admin.
   adminUnreadCount    Int                       @default(0)
+  /// Highest message `seq` in this conversation (0 = no messages). Incremented under a row lock with every message.
+  messageSeq          Int                       @default(0)
+  lastCustomerSeq     Int                       @default(0)
+  lastAdminSeq        Int                       @default(0)
+  /// Read cursors: every message with seq <= cursor has been seen by that side.
+  customerReadSeq     Int                       @default(0)
+  adminReadSeq        Int                       @default(0)
+  customerLastReadAt  DateTime?
+  adminLastReadAt     DateTime?
   createdAt           DateTime                  @default(now())
   updatedAt           DateTime                  @updatedAt
 
-  customer User             @relation("SupportConversationCustomer", fields: [customerId], references: [id], onDelete: Cascade)
-  messages SupportMessage[]
+  customer     User             @relation("SupportConversationCustomer", fields: [customerId], references: [id], onDelete: Cascade)
+  relatedOrder Order?           @relation("SupportConversationOrder", fields: [relatedOrderId], references: [id], onDelete: SetNull)
+  messages     SupportMessage[]
 
-  // Admin conversation list: recent conversations, optionally filtered by status.
+  // Customer list (keyset, newest activity first).
+  @@index([customerId, lastMessageAt(sort: Desc), id(sort: Desc)])
+  // Admin inbox: recent conversations filtered by status.
   @@index([status, lastMessageAt])
-  // Admin "needs reply" view: unread-first ordering.
-  @@index([adminUnreadCount, lastMessageAt])
+  @@index([lastMessageAt(sort: Desc), id(sort: Desc)])
 }
 
 model SupportMessage {
@@ -457,8 +610,15 @@ model SupportMessage {
   // conversation history stays stable even if a user's role changes later.
   senderRole     SupportSenderRole
   content        String            @db.VarChar(2000)
+  /// LEGACY per-message read flag (baseline). Read state is now the conversation's cursors; messages are append-only.
   readAt         DateTime?
   createdAt      DateTime          @default(now())
+  /// Position inside the conversation (1-based, gapless, assigned under the conversation row lock).
+  seq            Int
+  /// Operation identity of the send that created this message, scoped to its author. NULL only for pre-Phase-8 messages.
+  idempotencyKey String?           @db.Uuid
+  /// SHA-256 (hex) of the canonical operation payload; a retry with the same key but different content is rejected.
+  payloadHash    String?           @db.Char(64)
 
   conversation SupportConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   // Restrict (not Cascade): mirrors AdminAuditEvent/InventoryTransaction —
@@ -467,8 +627,345 @@ model SupportMessage {
   // conversation cascades on user deletion above.
   sender       User                @relation("SupportMessageSender", fields: [senderId], references: [id], onDelete: Restrict)
 
-  // Conversation timeline, newest/oldest paging.
+  // Gapless, unique position per conversation: stable ordering and cursor paging.
+  @@unique([conversationId, seq])
+  // Idempotency: one message per (author, operation identity). NULLs (legacy rows) never collide.
+  @@unique([senderId, idempotencyKey])
+  // Timeline by time (legacy index).
   @@index([conversationId, createdAt])
-  // Unread-by-recipient lookups scoped to one conversation and one sender side.
+  // Legacy index from the baseline's per-message read flag.
   @@index([conversationId, senderRole, readAt])
+}
+
+// Phase 6 (Admin Core): durable payment reconciliation and verified refund records.
+//
+// Why new tables (see docs/payment-reconciliation.md): PaymentEvent requires a Payment (so it cannot hold an event that
+// matched none), AdminAuditEvent requires an admin actor (so it cannot record a system-detected case), and nothing stores
+// a refund amount at all. Both models are additive; no existing table or column changes.
+//
+// Database rules that Prisma cannot express live as raw SQL in
+// prisma/migrations/20261213090000_payment_reconciliation_and_refunds/migration.sql and MUST be preserved by every later
+// migration (a `prisma migrate dev` diff must never drop them):
+//   (Phase 6.1: "_resolution_check" and "_manual_link_check" were REPLACED in migration 20261215091000_reconciliation_note_checks
+//   so the note must be NOT NULL, not merely "not blank when present". Their current definitions are the 6.1 ones.)
+//   - "PaymentReconciliationCase_resolution_check": a closed case (RESOLVED/DISMISSED) has resolvedAt, resolvedById and a
+//     non-blank resolutionNote; an open one has none of resolvedAt
+//   - "PaymentReconciliationCase_review_check": UNDER_REVIEW has reviewedAt and reviewedById
+//   - "PaymentReconciliationCase_manual_link_check": a manual link has payment, admin, time and a non-blank note
+//   - "PaymentReconciliationCase_amount_currency_check": signedAmount and currency are both set or both null; amount >= 0
+//   - "PaymentRefundRecord_amount_positive_check", "_reason_not_blank_check", "_currency_check",
+//     "_reference_not_blank_check"
+
+enum ReconciliationCaseStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+/// One value per `commerce.payment.reconciliation_required` reason the Phase 5.1 code actually emits.
+enum ReconciliationReason {
+  UNKNOWN_PAYMENT
+  REFUND_REPORTED
+  INTEGRATION_MISMATCH
+  CHILD_TRANSACTION
+  TRANSITION_NOT_ALLOWED
+  ALREADY_COLLECTED
+  SECOND_COLLECTION
+  SECOND_COLLECTION_RACE
+  AMOUNT_MISMATCH
+  CURRENCY_MISMATCH
+}
+
+/// A payment event that was authenticated by the provider (HMAC verified) but could not be applied automatically.
+/// Only authenticated identifiers are stored: never a raw callback body, an unsigned field, a secret or customer data.
+/// There is deliberately NO orderId: the order of a case is derived from its linked Payment, so a case can never claim
+/// an order that its payment does not belong to.
+model PaymentReconciliationCase {
+  id                     String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// `<provider>:<reason>:<providerEventId>`. Unique: a redelivered callback can never open a second case.
+  dedupeKey              String                   @unique
+  provider               PaymentProvider
+  reason                 ReconciliationReason
+  status                 ReconciliationCaseStatus @default(OPEN)
+  eventType              String
+  /// ProviderEventStatus as mapped from the authenticated callback (may be "REFUND_REPORTED"); null when not mapped.
+  eventStatus            String?
+  /// The provider's authenticated payment identifier (Paymob `order.id`).
+  providerPaymentId      String?
+  /// Authenticated provider event identifier (for example `transaction:123:PAID`).
+  providerEventId        String
+  /// Only set by exact match on the authenticated provider payment id, or by a confirmed manual link.
+  paymentId              String?                  @db.Uuid
+  /// The payment's last verified status when the case was opened.
+  paymentStatusAtCapture PaymentStatus?
+  /// The SIGNED `amount_cents` of the transaction the callback describes. It is the transaction amount, NOT a refund amount.
+  signedAmount           Decimal?                 @db.Decimal(12, 2)
+  currency               String?                  @db.VarChar(3)
+  linkedManually         Boolean                  @default(false)
+  linkedById             String?                  @db.Uuid
+  linkedAt               DateTime?
+  linkNote               String?
+  reviewedById           String?                  @db.Uuid
+  reviewedAt             DateTime?
+  resolvedById           String?                  @db.Uuid
+  resolvedAt             DateTime?
+  resolutionNote         String?
+  createdAt              DateTime                 @default(now())
+  updatedAt              DateTime                 @updatedAt
+
+  payment       Payment?              @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  linkedBy      User?                 @relation("ReconciliationLinkedBy", fields: [linkedById], references: [id], onDelete: Restrict)
+  reviewedBy    User?                 @relation("ReconciliationReviewedBy", fields: [reviewedById], references: [id], onDelete: Restrict)
+  resolvedBy    User?                 @relation("ReconciliationResolvedBy", fields: [resolvedById], references: [id], onDelete: Restrict)
+  refundRecords PaymentRefundRecord[]
+
+  // Case list, newest first, optionally by status.
+  @@index([status, createdAt])
+  @@index([reason, status, createdAt])
+  @@index([provider, createdAt])
+  // Cases of one payment (payment detail page, refund-report indicator).
+  @@index([paymentId, status])
+  // Search by the provider's payment identifier.
+  @@index([providerPaymentId])
+}
+
+/// A refund that an administrator independently verified in the provider's dashboard and recorded in Nexora. Nexora never
+/// executes the refund: this row is the only source of a refunded amount (an unsigned webhook field is never one).
+/// Append-only: there is no update or delete path, and every foreign key is RESTRICT.
+model PaymentRefundRecord {
+  id                      String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  paymentId               String          @db.Uuid
+  /// Copied from the payment so the provider-reference uniqueness below can be a plain unique index.
+  provider                PaymentProvider
+  amount                  Decimal         @db.Decimal(12, 2)
+  currency                String          @db.VarChar(3)
+  /// The provider's own refund/transaction reference, when the admin has one.
+  providerRefundReference String?
+  /// When the refund happened at the provider, if known (the recording time is `createdAt`).
+  externalRefundedAt      DateTime?
+  reason                  String
+  /// The id of the server-issued PaymentRefundOperation this record completed (Phase 6.1; older rows hold a Phase 6 form key).
+  /// Globally unique, so a retry of one operation can never record the same refund twice.
+  idempotencyKey          String          @unique
+  recordedById            String          @db.Uuid
+  reconciliationCaseId    String?         @db.Uuid
+  createdAt               DateTime        @default(now())
+
+  payment            Payment                    @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  recordedBy         User                       @relation("RefundRecordedBy", fields: [recordedById], references: [id], onDelete: Restrict)
+  reconciliationCase PaymentReconciliationCase? @relation(fields: [reconciliationCaseId], references: [id], onDelete: Restrict)
+
+  // One provider refund reference can be recorded once (NULLs are not compared).
+  @@unique([provider, providerRefundReference])
+  @@index([paymentId, createdAt])
+  @@index([reconciliationCaseId])
+}
+
+/// Phase 6.1: the durable identity of ONE refund-recording operation. An administrator opens an operation on the server
+/// (it gets an id from the database, not from the browser); that id is the idempotency key of the refund record it
+/// produces, so a retry, a double click or a page reload carries the same identity and can never record the refund twice.
+/// An operation is consumed exactly once, in the same transaction as its refund record. A genuinely new partial refund
+/// needs a new operation, which the administrator opens explicitly. The id is an identity, never an authorization: every
+/// request is still authorized from the database role and re-checked inside the transaction.
+///
+/// Rules Prisma cannot express (see the migration 20261215090000_refund_recording_operations):
+///   - partial unique index "PaymentRefundOperation_one_open_per_payment" ON ("paymentId") WHERE "consumedAt" IS NULL
+///     (at most one open operation per payment, so two administrators share one identity instead of racing).
+model PaymentRefundOperation {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  paymentId  String    @db.Uuid
+  openedById String    @db.Uuid
+  openedAt   DateTime  @default(now())
+  /// Set in the same transaction that inserts the refund record whose idempotencyKey equals this id.
+  consumedAt DateTime?
+
+  payment  Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  openedBy User    @relation("RefundOperationOpenedBy", fields: [openedById], references: [id], onDelete: Restrict)
+
+  @@index([paymentId, openedAt])
+}
+
+// ---------------------------------------------------------------------------
+// Track B / AI-1: Intelligence Core foundation (additive; see docs/nexora-intelligence.md and
+// docs/track-b-parallel-execution.md). These models are deliberately separate from
+// SupportConversation/SupportMessage (human support, ADR-AI-008) and have no relation to any
+// Commerce model other than the owning User.
+//
+// Database rules that Prisma cannot express live as raw SQL in
+// prisma/migrations/20261205090000_ai_foundation/migration.sql and MUST be preserved by every later
+// migration (a `prisma migrate dev` diff must never drop them):
+//   - CHECK "AiConversation_messageCount_check": messageCount >= 0
+//   - CHECK "AiConversation_expiry_check": expiresAt >= createdAt
+//   - CHECK "AiMessage_seq_check": seq >= 1
+//   - CHECK "AiMessage_content_length_check": 1..10000 characters
+//   - CHECK "AiUsageRecord_nonnegative_check": token, cost and latency values are never negative
+// ---------------------------------------------------------------------------
+
+enum AiAssistant {
+  CUSTOMER
+  ADMIN
+}
+
+enum AiMessageRole {
+  USER
+  ASSISTANT
+}
+
+enum AiUsageKind {
+  MODEL_CALL
+  TOOL_CALL
+}
+
+enum AiCallOutcome {
+  SUCCESS
+  PROVIDER_ERROR
+  PROVIDER_TIMEOUT
+  TOOL_REJECTED
+  TOOL_ERROR
+}
+
+/// One thread owned by exactly one (assistant, user) pair. Every read, write and delete filters on
+/// BOTH `assistant` and `userId` derived on the server; a conversation id alone never grants access.
+/// `expiresAt` is the retention deadline (lastMessageAt + the configured retention days): reads treat an
+/// expired row as absent and `purgeExpiredAiData` deletes it. Deleting the user cascades.
+model AiConversation {
+  id            String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assistant     AiAssistant
+  userId        String      @db.Uuid
+  title         String?     @db.VarChar(120)
+  // Last assigned message sequence number; incremented atomically with each message insert.
+  messageCount  Int         @default(0)
+  lastMessageAt DateTime    @default(now())
+  expiresAt     DateTime
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  user         User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages     AiMessage[]
+  usageRecords AiUsageRecord[]
+
+  // Owner's conversation list for one assistant, most recent first (also the ownership lookup shape).
+  @@index([userId, assistant, lastMessageAt])
+  // Retention purge.
+  @@index([expiresAt])
+}
+
+/// Only the user's text and the assistant's final sanitized text are stored. Tool arguments and tool
+/// results are NOT persisted (business facts are re-fetched each turn; only metadata goes to
+/// AiUsageRecord). SYSTEM instructions are never stored.
+model AiMessage {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  conversationId String        @db.Uuid
+  seq            Int
+  role           AiMessageRole
+  content        String
+  createdAt      DateTime      @default(now())
+
+  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, seq])
+  @@index([conversationId, createdAt])
+}
+
+/// One row per model call and per tool call. Contains NO prompt, message, argument or result
+/// content. `userId` is intentionally a plain uuid without a foreign key so cost accounting survives
+/// user deletion as a pseudonymous record, and `conversationId` is SET NULL when a conversation is
+/// deleted. Usage rows are purged by age (`purgeExpiredAiData`).
+model AiUsageRecord {
+  id                  String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind                AiUsageKind
+  assistant           AiAssistant
+  userId              String        @db.Uuid
+  conversationId      String?       @db.Uuid
+  providerId          String        @db.VarChar(40)
+  // Model profile name for MODEL_CALL rows; null for TOOL_CALL rows.
+  modelProfile        String?       @db.VarChar(100)
+  // Tool name for TOOL_CALL rows; null for MODEL_CALL rows.
+  toolName            String?       @db.VarChar(64)
+  outcome             AiCallOutcome
+  errorCode           String?       @db.VarChar(64)
+  inputTokens         Int?
+  outputTokens        Int?
+  // Estimated cost in micro-USD (1 = 0.000001 USD); null when the profile has no pricing configured.
+  estimatedCostMicros Int?
+  latencyMs           Int
+  createdAt           DateTime      @default(now())
+
+  conversation AiConversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  // Per-user quota window and per-user history.
+  @@index([userId, createdAt])
+  // Global ceiling window, purge by age.
+  @@index([createdAt])
+  @@index([conversationId])
+}
+
+// ---------------------------------------------------------------------------
+// Track B / AI-1.1: atomic quota enforcement (additive). See lib/intelligence/quota.ts for the accounting contract.
+// ---------------------------------------------------------------------------
+
+/// One row per provider-call ATTEMPT, inserted BEFORE the call inside a transaction that holds an advisory lock, and never
+/// refunded (success, error and timeout all cost one slot). The daily quotas count rows in the rolling 24-hour window of
+/// THIS table only; `AiUsageRecord` is a separate best-effort audit log. `userId` is a plain uuid without a foreign key
+/// (like `AiUsageRecord`) so the platform ceiling stays correct if an account is deleted; rows older than 48 hours are
+/// purged by `purgeExpiredAiData`.
+model AiQuotaReservation {
+  id         String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assistant  AiAssistant
+  userId     String      @db.Uuid
+  reservedAt DateTime    @default(now())
+  /// AI-2: true when `userId` holds an anonymous session id (see AiAnonSession) rather than a user id.
+  anonymous  Boolean     @default(false)
+
+  // Per-user, per-assistant window count.
+  @@index([userId, assistant, reservedAt])
+  // Platform window count and purge by age.
+  @@index([reservedAt])
+  // AI-2: anonymous aggregate window count.
+  @@index([anonymous, reservedAt])
+}
+
+
+// ---------------------------------------------------------------------------
+// Track B / AI-2: anonymous Customer AI sessions (additive). See lib/intelligence/anonymous.ts and
+// prisma/migrations/20261213090000_ai_anonymous_sessions/migration.sql for the rationale.
+//
+// CHECK constraints created in the migration (not expressible in Prisma):
+//   - CHECK "AiAnonSession_tokenHash_check": tokenHash is 64 lowercase hex characters (a SHA-256 digest, never a raw token)
+//   - CHECK "AiAnonSession_messageCount_check": messageCount >= 0
+//   - CHECK "AiAnonSession_expiry_check": expiresAt > createdAt
+//   - CHECK "AiAnonMessage_seq_check": seq >= 1
+//   - CHECK "AiAnonMessage_content_length_check": 1..10000 characters
+// ---------------------------------------------------------------------------
+
+/// One anonymous visitor. The raw token exists only in the visitor's HttpOnly cookie; only its SHA-256 digest is stored. `id` is the
+/// server-generated quota identity. The lifetime is fixed (expiresAt = createdAt + 24 h) and never extended, so the per-session
+/// quota window and the session cannot be refreshed by waiting. Expired rows are unreadable at once and purged by `purgeExpiredAiData`.
+model AiAnonSession {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tokenHash    String   @unique @db.Char(64)
+  messageCount Int      @default(0)
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  messages AiAnonMessage[]
+
+  // Retention purge and the bounded-active-sessions count.
+  @@index([expiresAt])
+}
+
+/// The anonymous session's single conversation. Text only (no tool arguments or results), like AiMessage.
+model AiAnonMessage {
+  id        String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId String        @db.Uuid
+  seq       Int
+  role      AiMessageRole
+  content   String
+  createdAt DateTime      @default(now())
+
+  session AiAnonSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, seq])
+  @@index([sessionId, createdAt])
 }

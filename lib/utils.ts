@@ -20,8 +20,3 @@ export function convertToPlainObject<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
 }
 
-/** Formats a numeric string (e.g. a converted `Decimal`) as an EGP amount. */
-export function formatCurrency(value: string | number, currency = "EGP") {
-  const numericValue = typeof value === "string" ? Number(value) : value;
-  return new Intl.NumberFormat("en-EG", { style: "currency", currency }).format(numericValue);
-}

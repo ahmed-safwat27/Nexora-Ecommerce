@@ -1,0 +1,276 @@
+/*
+ * checkout-form-dom-harness.tsx.example
+ *
+ * Sandbox verification for Phase 4C. Renders the REAL CheckoutForm and the REAL
+ * placeOrderAction in jsdom under React 19, with only the session, database,
+ * payments and redirect stubbed, and runs every failure scenario end to end.
+ * See docs/verification/checkout-form-dom-harness.md for how to run it.
+ *
+ * It is kept as an ".example" file on purpose: it needs jsdom, which is not a
+ * project dependency, and it must not be compiled or linted with the app.
+ * jsdom is NOT a browser: this proves React/form behavior, not real-browser or
+ * real Google Maps behavior.
+ */
+/* One-off sandbox harness: real CheckoutForm + real placeOrderAction in jsdom (React 19.2.4).
+   External deps (session, DB, payments, redirect) are stubbed. NOT part of the project. */
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const ROOT = process.cwd(); // run from the project root
+const req = createRequire(path.join(ROOT, "package.json"));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { JSDOM } = require(process.env.JSDOM_PATH ?? "jsdom"); // npm i --no-save jsdom (NOT a project dependency)
+
+const dom = new JSDOM("<!doctype html><div id=root></div>", { pretendToBeVisual: true, url: "http://localhost/checkout" });
+const g = globalThis as Record<string, unknown>;
+for (const key of Object.getOwnPropertyNames(dom.window)) {
+  if (key in globalThis && !["window", "document", "navigator", "self"].includes(key)) continue;
+  try { Object.defineProperty(globalThis, key, { value: dom.window[key], configurable: true, writable: true }); } catch { /* ignore */ }
+}
+Object.defineProperty(globalThis, "window", { value: dom.window, configurable: true, writable: true });
+Object.defineProperty(globalThis, "FormData", { value: dom.window.FormData, configurable: true, writable: true });
+Object.defineProperty(globalThis, "self", { value: dom.window, configurable: true, writable: true });
+Object.defineProperty(globalThis, "document", { value: dom.window.document, configurable: true, writable: true });
+Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true, writable: true });
+g.IS_REACT_ACT_ENVIRONMENT = false;
+
+/* ---------------- stubs ---------------- */
+const world = {
+  scenario: "success" as string,
+  delayMs: 0,
+  keysSeen: [] as string[],
+  txCalls: 0,
+  redirected: undefined as string | undefined,
+  locationsSeen: [] as unknown[],
+  paymentFailed: false,
+  existingOrder: null as unknown,
+  reported: [] as unknown[],
+};
+const wait = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function seed(file: string, exports: any) {
+  const resolved = req.resolve(path.join(ROOT, file));
+  req.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports, children: [], paths: [] } as unknown as NodeModule;
+}
+seed("node_modules/server-only/index.js", {});
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const checkoutLib = req("./lib/commerce/checkout");
+const { CommerceError } = checkoutLib;
+
+const summary = { cartId: "cart-1", cartVersion: 1, currency: "EGP", items: [{ variantId: "v1", productId: "p1", categoryId: "c1", categoryName: "C", sku: "SKU", name: "Bag", variantName: "Red", quantity: 1, price: "100.00", image: "/x.png", lineTotal: "100.00" }], subtotal: "100.00", discountPrice: "0.00", shippingPrice: "75.00", taxPrice: "0.00", totalPrice: "175.00", couponId: null, couponUsedCount: null, couponCode: null, changes: [] };
+
+seed("auth.ts", { auth: async () => ({ user: { id: "user-1" } }) });
+seed("lib/observability.ts", { reportServerError: (...args: unknown[]) => { world.reported.push(args); } });
+seed("lib/admin/inventory.ts", { deductVariantStock: async () => true });
+seed("lib/commerce/checkout.ts", {
+  ...checkoutLib,
+  buildTrustedCheckoutSummary: async () => {
+    if (world.scenario === "stock") throw new CommerceError("STOCK_CHANGED", "Bag · Red became unavailable. Review your cart and try again.");
+    if (world.scenario === "coupon") throw new CommerceError("COUPON_INVALID", "This coupon was exhausted while you were ordering. Review your cart and try again.");
+    if (world.scenario === "unexpected") throw new Error("connection to database db.internal:5432 failed: password=hunter2");
+    return summary;
+  },
+});
+seed("lib/payments/index.ts", {
+  isPaymobEnabled: () => true,
+  getPaymentProvider: (name: string) => ({
+    createPayment: async () => {
+      if (name === "PAYMOB") throw new Error("Paymob 502 secret_key=sk_live_abc");
+      return { status: "PENDING", providerPaymentId: "cod-1" };
+    },
+  }),
+});
+const tx = {
+  order: {
+    findUnique: async () => null,
+    create: async (args: { data: { shippingAddress: unknown } }) => { world.locationsSeen.push(args.data.shippingAddress); return { id: "order-1", orderNumber: "NX-1" }; },
+  },
+  payment: { create: async () => ({}) },
+  user: { findMany: async () => [], update: async () => ({}) },
+  notification: { createMany: async () => ({}) },
+  cart: { updateMany: async () => ({ count: 1 }) },
+  coupon: { updateMany: async () => ({ count: 1 }) },
+};
+seed("lib/prisma.ts", {
+  prisma: {
+    order: {
+      findUnique: async (args: { where: { userId_checkoutKey?: { checkoutKey: string }; id?: string } }) => {
+        if (args.where.userId_checkoutKey) {
+          world.keysSeen.push(args.where.userId_checkoutKey.checkoutKey);
+          return world.existingOrder;
+        }
+        // startPaymobAttempt lookup by id
+        return { id: "order-1", orderNumber: "NX-1", paymentMethod: "ONLINE", currency: "EGP", status: "PENDING", totalPrice: "175.00", user: { email: "a@b.co" }, items: [{}], shippingAddress: { fullName: "Nora Ali", address: "12 Tahrir St", city: "Cairo", postalCode: "11511", country: "Egypt", phone: "01001234567" }, payments: [{ id: "pay-1", status: "PENDING", provider: "PAYMOB", checkoutUrl: null }] };
+      },
+    },
+    payment: { updateMany: async (a: { data: { status?: string } }) => { if (a.data.status === "FAILED") world.paymentFailed = true; return { count: 1 }; }, findUnique: async () => null },
+    $transaction: async (fn: (t: typeof tx) => Promise<unknown>) => {
+      world.txCalls += 1;
+      if (world.delayMs) await wait(world.delayMs);
+      return fn(tx);
+    },
+  },
+});
+seed("node_modules/next/navigation.js", {
+  redirect: (url: string) => { world.redirected = url; throw Object.assign(new Error("NEXT_REDIRECT"), { url, isRedirect: true }); },
+});
+
+// Load the REAL action with the stubs in place, then wrap it so a redirect is recorded, not thrown into React.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const realActions = req("./lib/actions/order.actions");
+seed("lib/actions/order.actions.ts", {
+  placeOrderAction: async (prev: unknown, fd: FormData) => {
+    try { return await realActions.placeOrderAction(prev, fd); }
+    catch (error) { if ((error as { isRedirect?: boolean }).isRedirect) return {}; throw error; }
+  },
+});
+
+/* ---------------- render the real form ---------------- */
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const React = req("react");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { createRoot } = req("react-dom/client");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { CheckoutForm } = req("./components/checkout/checkout-form");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { LocaleProvider } = req("./components/shared/locale-provider");
+const h = React.createElement;
+
+const cart = { items: [], subtotal: "100.00", discountPrice: "0.00", currency: "EGP", couponCode: null, shippingPrice: "75.00", taxPrice: "0.00", totalPrice: "175.00" };
+const saved = { fullName: "Nora Ali", address: "12 Tahrir St", city: "Cairo", postalCode: "11511", country: "Egypt", phone: "01001234567", latitude: 30.0444, longitude: 31.2357, formattedAddress: "Pinned place" };
+const root = createRoot(document.getElementById("root"));
+function mount(key: string, locale = "en") {
+  root.render(h(LocaleProvider, { locale }, h(CheckoutForm, { address: saved, cart, checkoutKey: key, paymobEnabled: true })));
+}
+
+const $ = (id: string) => document.getElementById(id) as HTMLInputElement;
+const radio = (v: string) => document.querySelector(`input[name=paymentMethod][value=${v}]`) as HTMLInputElement;
+const hidden = (n: string) => (document.querySelector(`input[type=hidden][name=${n}]`) as HTMLInputElement).value;
+const form = () => document.querySelector("form") as HTMLFormElement;
+function type(id: string, value: string) {
+  const el = $(id);
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")!.set!.call(el, value);
+  el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+}
+const snapshot = () => ({
+  fullName: $("fullName").value, address: $("address").value, city: $("city").value, postalCode: $("postalCode").value,
+  country: $("country").value, phone: $("phone").value, payment: radio("PAYMOB").checked ? "PAYMOB" : radio("COD").checked ? "COD" : "none",
+  lat: hidden("latitude"), lng: hidden("longitude"), key: hidden("checkoutKey"),
+});
+const errText = (id: string) => document.getElementById(`${id}-error`)?.textContent ?? "";
+const banner = () => document.querySelector("[role=alert]")?.textContent ?? "";
+async function submit() { form().requestSubmit(); await wait(150); }
+
+const results: { name: string; ok: boolean; detail?: string }[] = [];
+function check(name: string, ok: boolean, detail = "") { results.push({ name, ok, detail }); console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + detail}`); }
+const same = (a: object, b: object) => JSON.stringify(a) === JSON.stringify(b);
+
+(async () => {
+  mount("11111111-1111-4111-8111-111111111111");
+  await wait(80);
+  const typed = { fullName: "Nora Ali", address: "12 Tahrir St", city: "Cairo", postalCode: "11511", country: "Egypt", phone: "01001234567" };
+  for (const [k, v] of Object.entries(typed)) type(k, v);
+  radio("PAYMOB").click();
+  await wait(30);
+  const before = snapshot();
+  check("initial: saved map pin is submitted with the form", before.lat === "30.0444" && before.lng === "31.2357", JSON.stringify(before));
+  check("initial: PAYMOB selection took effect", before.payment === "PAYMOB", before.payment);
+
+  // 1) Each invalid field in turn: real zod validation, values + payment + pin + key preserved
+  const invalid: [string, string][] = [["fullName", "A"], ["address", "abcd"], ["city", "C"], ["postalCode", "1"], ["country", "E"], ["phone", "abc12345"]];
+  for (const [field, bad] of invalid) {
+    const good = (typed as Record<string, string>)[field];
+    type(field, bad);
+    await wait(20);
+    const shouldKeep = snapshot();
+    world.scenario = "success";
+    await submit();
+    const after = snapshot();
+    check(`invalid ${field}: every value, PAYMOB and pin preserved`, same(after, shouldKeep) || (field === "address" && after.lat === "" ), JSON.stringify({ after, shouldKeep }));
+    check(`invalid ${field}: field-specific error shown + focused`, errText(field).length > 0 && document.activeElement?.id === field, `err="${errText(field)}" active=${document.activeElement?.id}`);
+    check(`invalid ${field}: no order created, no redirect`, world.txCalls === 0 && world.redirected === undefined);
+    type(field, good);
+    await wait(20);
+    check(`invalid ${field}: error clears once that field is edited (value kept)`, errText(field) === "" && $(field).value === good);
+  }
+
+  // 2) Stock changed / coupon / unexpected / paymob-init, all with the same key
+  const failures: [string, string, RegExp][] = [
+    ["stock", "stock changed", /became unavailable/],
+    ["coupon", "coupon invalid", /coupon was exhausted/],
+    ["unexpected", "order creation failure", /Unable to create your order right now/],
+  ];
+  for (const [scenario, label, expected] of failures) {
+    world.scenario = scenario; world.txCalls = 0;
+    const keep = snapshot();
+    await submit();
+    const after = snapshot();
+    check(`${label}: curated error shown`, expected.test(banner()), banner());
+    check(`${label}: no internals leaked to the page`, !/hunter2|db\.internal|password|sk_live|stack|at Object/i.test(document.body.textContent ?? ""), banner());
+    check(`${label}: all values + PAYMOB + pin + key preserved`, same(after, keep), JSON.stringify({ after, keep }));
+    check(`${label}: server attempted exactly once`, world.txCalls === 1, String(world.txCalls));
+  }
+
+  // 3) Paymob initialization error: order saved server-side, form keeps everything, retry resolves to the saved order
+  world.scenario = "paymob"; world.txCalls = 0;
+  const keepPay = snapshot();
+  await submit();
+  const afterPay = snapshot();
+  check("paymob init error: curated 'order is saved' message", /couldn't start Paymob checkout/.test(banner()), banner());
+  check("paymob init error: secrets from the provider not shown", !/sk_live|secret_key|502/.test(document.body.textContent ?? ""));
+  check("paymob init error: all values + PAYMOB + pin + key preserved", same(afterPay, keepPay), JSON.stringify({ afterPay, keepPay }));
+  check("paymob init error: payment attempt marked failed server-side (existing behaviour)", world.paymentFailed === true);
+  // retry: the order now exists for this key (as it would in the database)
+  world.existingOrder = { id: "order-1", payments: [{ checkoutUrl: null }] };
+  await submit();
+  check("retry after paymob failure: same checkout key reused, resolves to the saved order (no duplicate)", world.redirected === "/order/order-1" && world.txCalls === 1, `redirected=${world.redirected} tx=${world.txCalls}`);
+  world.existingOrder = null; world.redirected = undefined;
+
+  // 4) Key stability across a parent re-render with a NEW prop (e.g. a refresh), plus all attempts used one key
+  mount("22222222-2222-4222-8222-222222222222");
+  await wait(60);
+  check("checkout key is stable even if the parent passes a new one", hidden("checkoutKey") === "11111111-1111-4111-8111-111111111111", hidden("checkoutKey"));
+  const distinctKeys = new Set(world.keysSeen);
+  check("every server attempt used the same idempotency key", distinctKeys.size === 1 && distinctKeys.has("11111111-1111-4111-8111-111111111111"), JSON.stringify([...distinctKeys]));
+
+  // 5) Duplicate submission while pending
+  world.scenario = "success"; world.delayMs = 120; world.txCalls = 0; world.redirected = undefined;
+  radio("COD").click();
+  await wait(20);
+  form().requestSubmit(); form().requestSubmit(); form().requestSubmit();
+  await wait(60);
+  check("pending: submit button disabled + label switched", ($("fullName").form!.querySelector("button[type=submit]") as HTMLButtonElement).disabled === true);
+  await wait(300);
+  check("duplicate submits while pending reach the server once", world.txCalls === 1, String(world.txCalls));
+
+  // 6) Success: COD, redirect (existing behaviour), pin was submitted with the order
+  check("success: COD order redirected to its confirmation page", world.redirected === "/order/order-1", String(world.redirected));
+  const snap = world.locationsSeen.at(-1) as { latitude?: number; longitude?: number; phone?: string } | undefined;
+  check("success: confirmed pin stored with the address snapshot", snap?.latitude === 30.0444 && snap?.longitude === 31.2357, JSON.stringify(snap));
+  world.delayMs = 0;
+
+  // 7) Editing the street after a pin was confirmed withholds the pin from the next submission
+  world.redirected = undefined; world.scenario = "stock";
+  type("address", "14 Tahrir St");
+  await wait(40);
+  check("editing the street withholds the stale pin (hidden inputs empty)", hidden("latitude") === "" && hidden("longitude") === "", `${hidden("latitude")},${hidden("longitude")}`);
+  await submit();
+  check("after that failure the typed street and the withheld pin are both intact", $("address").value === "14 Tahrir St" && hidden("latitude") === "");
+
+  // 8) Arabic digits survive a failed submit exactly as typed, and are normalized only on success
+  world.scenario = "success"; world.txCalls = 0; world.locationsSeen = [];
+  type("address", "12 Tahrir St");
+  type("phone", "٠١٠٠١٢٣٤٥٦٧");
+  await wait(30);
+  radio("COD").click();
+  await wait(20);
+  check("arabic digits typed are shown unchanged", $("phone").value === "٠١٠٠١٢٣٤٥٦٧");
+  await submit();
+  const stored = world.locationsSeen.at(-1) as { phone?: string } | undefined;
+  check("arabic digits are stored as ASCII after validation, leading zero kept", stored?.phone === "01001234567", JSON.stringify(stored));
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  process.exit(failed.length ? 1 : 0);
+})().catch((error) => { console.error("HARNESS ERROR", error); process.exit(2); });

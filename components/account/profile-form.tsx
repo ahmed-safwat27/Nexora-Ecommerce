@@ -10,20 +10,22 @@ import {
   type ProfileActionState,
 } from "@/lib/actions/profile.actions";
 import type { ProfileInput } from "@/lib/validators";
+import { useT } from "@/components/shared/locale-provider";
 
 const initialState: ProfileActionState = {};
 
 const fields = [
-  { name: "name", label: "Account name", autoComplete: "name" },
-  { name: "fullName", label: "Recipient name", autoComplete: "name" },
-  { name: "address", label: "Street address", autoComplete: "street-address" },
-  { name: "city", label: "City", autoComplete: "address-level2" },
-  { name: "postalCode", label: "Postal code", autoComplete: "postal-code" },
-  { name: "country", label: "Country", autoComplete: "country-name" },
-  { name: "phone", label: "Phone number", autoComplete: "tel" },
+  { name: "name", labelKey: "accountName", autoComplete: "name" },
+  { name: "fullName", labelKey: "recipientName", autoComplete: "name" },
+  { name: "address", labelKey: "streetAddress", autoComplete: "street-address" },
+  { name: "city", labelKey: "cityLabel", autoComplete: "address-level2" },
+  { name: "postalCode", labelKey: "postalCode", autoComplete: "postal-code" },
+  { name: "country", labelKey: "countryLabel", autoComplete: "country-name" },
+  { name: "phone", labelKey: "phoneNumber", autoComplete: "tel" },
 ] as const;
 
 export function ProfileForm({ profile }: { profile: ProfileInput }) {
+  const { t, lm } = useT();
   const [state, formAction, pending] = useActionState(
     updateProfileAction,
     initialState,
@@ -39,7 +41,7 @@ export function ProfileForm({ profile }: { profile: ProfileInput }) {
           return (
             <div key={field.name} className={spansBothColumns ? "sm:col-span-2" : undefined}>
               <label htmlFor={field.name} className="mb-2 block text-sm font-medium">
-                {field.label}
+                {t[field.labelKey]}
               </label>
               <Input
                 id={field.name}
@@ -51,8 +53,8 @@ export function ProfileForm({ profile }: { profile: ProfileInput }) {
                 required
               />
               {error ? (
-                <p id={`${field.name}-error`} className="mt-1 text-sm text-destructive">
-                  {error}
+                <p id={`${field.name}-error`} className="mt-1 text-sm text-destructive-text">
+                  {lm(error)}
                 </p>
               ) : null}
             </div>
@@ -65,17 +67,17 @@ export function ProfileForm({ profile }: { profile: ProfileInput }) {
           role="status"
           className={`mt-5 rounded-md p-3 text-sm ${
             state.success
-              ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-              : "bg-destructive/10 text-destructive"
+              ? "bg-success/10 text-success-text"
+              : "bg-destructive/10 text-destructive-text"
           }`}
         >
-          {state.message}
+          {lm(state.message)}
         </p>
       ) : null}
 
       <Button type="submit" size="lg" className="mt-5" disabled={pending}>
         <SaveIcon />
-        {pending ? "Saving..." : "Save profile"}
+        {pending ? t.saving : t.saveProfile}
       </Button>
     </form>
   );

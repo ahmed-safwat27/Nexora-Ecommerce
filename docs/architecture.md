@@ -26,7 +26,7 @@ The working modules are:
 | Product domain | product images array and aggregate stock | normalized categories, variants/SKUs, and variant inventory |
 | Checkout | authoritative COD checkout | explicit delivery and payment domains; verified provider webhooks when a provider is selected |
 | Orders | snapshot JSON items and separate paid/delivered flags | normalized payment state and richer fulfilment history |
-| Customer features | profile and order history | wishlist, verified reviews, password management, and notifications |
+| Customer features | profile, order history and in-app notifications (Phase 7) | wishlist, verified reviews, and password management |
 | Administration | dashboard, products, and order fulfilment | categories, customers, reviews, coupons, inventory ledger, and settings |
 | Testing | unit tests plus build/runtime smoke checks | disposable-PostgreSQL integration tests and browser E2E for critical journeys |
 
@@ -63,6 +63,21 @@ The working modules are:
 
 Each phase must preserve the full `test → lint → typecheck → prisma validate →
 build` gate and add verification for its own business invariants.
+
+## Roadmap and Nexora Intelligence (AI-0)
+
+The remaining Commerce Core sequence (4E onward) and the independent Nexora Intelligence (AI) track are ordered in
+[`docs/roadmap.md`](roadmap.md). The AI architecture, domain boundaries, tool and security model and decisions are in
+[`docs/nexora-intelligence.md`](nexora-intelligence.md); the data-readiness matrix and metric definitions are in
+[`docs/nexora-intelligence-data-readiness.md`](nexora-intelligence-data-readiness.md). AI-0 is documentation only:
+nothing in the working modules above changes, and AI implementation (AI-1 onward) starts only after Commerce Phase 9.
+*Amendment 2026-12-05:* the owner approved parallel development, so AI-1 onward may be *developed* now on Track B
+(`docs/track-b-parallel-execution.md`); the Phase 9 requirement now governs *production release*. AI-1 adds the server-only
+module `lib/intelligence`, three additive tables (`AiConversation`, `AiMessage`, `AiUsageRecord`), `/api/ai/*` routes and two
+feature-flagged pages; none of the modules above was changed (`docs/nexora-intelligence.md` section 13).
+
+Numbering note: the "Phase 5/6/7" headings below record work done under an earlier numbering. In planning documents "Phase N"
+means the sequence in `docs/roadmap.md` section 2, which explains the overlap.
 
 ## Phase 2 catalog architecture
 
@@ -221,6 +236,43 @@ server-stored order/payment state and cannot mark payments successful. Paymob
 refunds are deliberately unsupported until merchant capability and the current
 refund contract are proven.
 
+### Commerce Phase 5: Paymob completion
+
+The full contract, official sources (read 2026-12-05), state rules, the list of authenticated events that are deliberately
+not applied, and the manual sandbox checklist are in `docs/paymob.md`. The implemented behavior, in brief:
+
+- The webhook authenticates before any database access (JSON type, a body limit enforced while streaming, schema, constant-time
+  HMAC), answers 400 for a rejected callback and a retryable 500 for a Nexora-side storage failure, and acknowledges (200,
+  applied to nothing) non-transaction callbacks and refund/void/capture child transactions.
+- The event processor applies a `PAID` or `AUTHORIZED` event only when the callback's amount and currency equal the persisted
+  payment. An authenticated collection that cannot be applied is logged as `commerce.payment.reconciliation_required`
+  (identifiers only) and, for `PAID`, left on record as a `PaymentEvent`; it never changes an order or rewrites `paidAt`.
+- The provider requires Paymob's `intention_order_id` (the id callbacks carry as `order.id`), bounds the outbound call to 10 s,
+  and maps uncaptured authorizations to `AUTHORIZED`. (Phase 5 also classified refunds from the callback's refunded amount;
+  Phase 5.1 removed that, see below.)
+- The return page resolves the customer's own order from Paymob's `order` id (or an `NX-…` reference) and is read-only; the order
+  page shows the persisted state, a pending-confirmation notice and a Continue/Retry control.
+- No schema change and no migration. Refund execution remains unsupported.
+
+### Commerce Phase 5.1: callback integrity
+
+Paymob's HMAC protects 20 listed fields and nothing else, so anything outside them can be changed by whoever delivers a request.
+Three consequences of that were corrected (full detail and the field-trust table are in `docs/paymob.md`):
+
+- **Refunds are reported, never classified.** `refunded_amount_cents` is unsigned and is never read. A signed `is_refunded` becomes a
+  provider event `REFUND_REPORTED`: the payment keeps its last verified status, the report is stored once as a `PaymentEvent`, and
+  an error-level `commerce.payment.reconciliation_required` (reason `refund_reported`) asks a person to reconcile. `REFUNDED` and
+  `PARTIALLY_REFUNDED` can come only from an adapter that independently trusts the amount; the Paymob adapter does not.
+- **Correlation is by the signed Paymob `order.id` only.** The unsigned `merchant_order_id` fallback was removed from both the
+  provider and the event processor; an authenticated callback that matches no stored payment is reported (`unknown_payment`).
+- **The signed `integration_id` must equal the configured one**, checked after the HMAC. A mismatch (and any authenticated
+  refund/void/capture child transaction) is acknowledged with 200, applied to nothing, and reported at error level.
+
+Also: a return with no reference now goes to the order list instead of showing the latest online order, and a cancelled payment on a
+pending order shows an explanation with no Retry. The Phase 4F retry action gained one lookup clause so the refusal holds for a
+hand-crafted request too (the SHA-256 pin is kept: the guard hashes the function without that clause). No schema change, no migration,
+no dependency change.
+
 ## Phase 6 release hardening
 
 Nexora V1 retains the modular monolith. Production responses use a per-request
@@ -258,7 +310,21 @@ active variant price by admin writes and a forward migration, so price sorting
 matches the price customers actually see. Cart refreshes batch variant reads in
 one query instead of issuing an N+1 query per line.
 
+### Commerce Phase 6: Admin Core and payment reconciliation
+
+Owner-supplied sequence (see `docs/roadmap.md`). Hardens the existing admin area and adds, without new infrastructure:
+`lib/admin/authz.ts` (database role re-read, in-transaction recheck), `lib/admin/audit.ts` (same-transaction audit events),
+`lib/admin/financial-metrics.ts` (refund-aware, per-currency dashboard figures), `PaymentReconciliationCase` and
+`PaymentRefundRecord` (one additive migration), the reconciliation and payment detail pages, and administrator-recorded refunds
+(`lib/payments/recorded-refunds.ts`). It does not call any Paymob refund API. Details: `docs/admin-core.md`,
+`docs/payment-reconciliation.md`.
+
 ## Phase 7 admin new-order notifications
+
+> **Superseded in detail by the owner-sequence Phase 7 (Notifications).** The text below is the historical baseline design and is
+> kept unchanged. The current model, event catalogue, transaction behaviour, audience separation, polling cadence (60 s,
+> count endpoint only) and retention are in [`docs/notifications.md`](notifications.md); the unique key is now
+> `(userId, dedupeKey)` and the enum has eleven types.
 
 No notification infrastructure existed before this phase; `Notification` is a
 new, deliberately minimal model (one row per Admin/Order/type) rather than a
@@ -273,8 +339,7 @@ The unique `(userId, orderId, type)` constraint is the idempotency guard.
 Callers always write with `createMany({ skipDuplicates: true })` instead of
 checking for existence first, so retried checkout requests, retried
 serializable transactions, and repeated notification-list polling can never
-produce a duplicate row. `type` is an enum with a single member (`NEW_ORDER`)
-today, kept as an enum rather than a free string so a future notification kind
+produce a duplicate row. `type` was an enum with a single member (`NEW_ORDER`), kept as an enum rather than a free string so a future notification kind
 extends the model instead of requiring a new one.
 
 Authorization follows the same pattern as every other admin mutation: the
@@ -294,3 +359,56 @@ non-Admin sessions so only Admins ever poll, and reuses the existing Phase 6
 view. Notification text is limited to the order number, currency, and total —
 no shipping address, phone number, or payment detail — so the bell cannot
 leak customer PII into a shared or screen-shared browser session.
+
+### Layout composition (Phase 3C)
+`SiteShell` renders the shared storefront chrome without constraining width. `app/(root)/layout.tsx` adds the centered `Container` for catalog/product/cart/account/admin routes; `app/(home)/layout.tsx` adds nothing, letting the homepage use full-width sections. Route groups do not change URLs, and neither group layout is a root layout (only `app/layout.tsx` is), so navigation between them stays client-side; the shell re-renders on that transition.
+
+## Phase 7 notifications (owner sequence)
+
+A central, typed notification service (`lib/notifications/`) emits customer and administrator in-app notifications from
+verified server-side events, inside the business transaction, with a stable per-event identity enforced by
+`UNIQUE(userId, dedupeKey)`. Audiences are separate end to end (stored audience, `(userId, audience)` scoping, separate
+routes/actions/pages, fresh database role check for administrators). The UI renders from structured parameters in the viewer's
+language. Email/SMS/push, queues, WebSockets and a scheduler are not part of this phase. Full design, failure behaviour,
+retention and rollback: [`docs/notifications.md`](notifications.md).
+
+## Phase 8 customer support (owner sequence)
+
+A human support system in four layers: customer UI (`/account/support`), administrator operations (`/admin/support`), domain
+services (`lib/support/*`, `lib/actions/support.actions.ts`, `app/api/support/**`) and storage (`SupportConversation`,
+`SupportMessage`). Messages are append-only with a gapless per-conversation sequence; read state is a pair of cursors; every
+write is one transaction on a row-locked conversation that also writes the Phase 7 notification (through
+`lib/notifications/events.ts`) and, for administrator actions, the `AdminAuditEvent`. Operations are idempotent per author
+(`UNIQUE(senderId, idempotencyKey)` plus a payload hash). There is no AI code, no assignment, no attachment and no external
+channel. Full design, lifecycle, limits, migration/rollback and owner decisions: [`docs/customer-support.md`](customer-support.md).
+
+## Phase 9 QA and production readiness (owner sequence)
+
+No feature was added. The phase audited the whole Track A application and changed only what the evidence required. Architecture-relevant outcomes:
+
+- **Status semantics.** A `loading.tsx` is a Suspense boundary that streams a 200 shell; it must therefore never sit on or above a page that calls `notFound()` or
+  `redirect()`. `(root)/loading.tsx` and `product/[slug]/loading.tsx` were removed; `tests/http-status-phase9.test.ts` enforces the rule over the source tree.
+  Admin keeps its skeletons because the admin layout gate runs outside them.
+- **API authentication.** The proxy answers unauthenticated protected `/api/*` with `401 {"error":"UNAUTHENTICATED"}`; pages keep the sign-in redirect.
+  Authorization remains in the route/service (the proxy is an additional gate, not the only one).
+- **CSP.** `script-src` and `style-src` stay nonce-only. The only inline-style allowance is `style-src-attr` with `'unsafe-hashes'` for the two `next/image` strings.
+  `lib/zod.ts` is the single zod entry point (browser `jitless`), and `ThemeProvider` receives the request nonce.
+- **Schema/database agreement.** `schema.prisma` now matches the migrations (`@default(now()) @updatedAt`, `@db.JsonB`, the two declared Cart indexes); applied migrations are immutable and checksummed in a test.
+- **Operations.** `scripts/ops-health-queries.sql` (read-only), `scripts/phase9-qa/` (evidence harness), and the runbooks in `docs/phase9-operational-readiness.md`.
+- **Known architectural limits, deliberately not changed:** per-process rate limiting; O(products) price sorting; sequential-scan admin search; in-transaction in-app notifications (correct until an external channel exists).
+  Details and thresholds: `docs/phase9-security-review.md`, `docs/phase9-performance-review.md`, `docs/phase9-owner-decisions.md`.
+
+---
+
+## Amendment 2026-12-15: Customer Intelligence (AI-2)
+
+The Intelligence Core gained a customer layer: `lib/intelligence/customer/` (pure logic and tools: search, similar, budget, policy, references; no database access), `lib/intelligence/services/` (the only database-touching
+code: public catalog, owner-scoped orders, page context) and `lib/intelligence/anonymous.ts` + `http-anonymous.ts` (anonymous sessions). Tools receive services by injection. Data flow:
+client -> route (delegates only) -> HTTP layer (flags, origin, identity, strict body) -> orchestrator (rate limit, history, quota reservation before every provider call) -> provider -> tool pipeline
+(audience, principal re-verification, input validation, bounded execution, output validation) -> service -> database. Schema: two anonymous tables and one column (see `docs/customer-intelligence.md` section 8).
+
+## Track C Competition Preview note (Phase 9 + AI-2.1)
+
+Integration seams (see `tests/integration/track-c-cross-track-db.test.ts`): AI code never imports Phase 8 support conversation code or tables (the single allowed edge is the public support-hours
+constant in `lib/support.ts`); `User` keeps all Phase 9 relations plus `aiConversations`; Track A and Track B share the per-process limiter table under separate key prefixes;
+the Coming Soon pages (`/account/intelligence`, `/admin/intelligence`) are inert server components with no API behind them.

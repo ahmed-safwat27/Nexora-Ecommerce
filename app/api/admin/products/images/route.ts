@@ -6,6 +6,80 @@ import { prisma } from "@/lib/prisma";
 
 export const runtime = "nodejs";
 
+/** Maximum file size for product image uploads (5 MB). */
+const MAX_FILE_SIZE = 5 * 1024 * 1024;
+
+/** Maximum number of files per upload request. */
+const MAX_FILES = 8;
+
+/** Allowed image MIME types for product uploads. */
+const ALLOWED_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+
+/** File signatures (magic numbers) for supported image formats. */
+const FILE_SIGNATURES = new Map<string, number[][]>([
+  ["image/jpeg", [[0xff, 0xd8, 0xff]]],
+  ["image/png", [[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]]],
+  ["image/webp", [[0x52, 0x49, 0x46, 0x46, -1, -1, -1, -1, 0x57, 0x45, 0x42, 0x50]]],
+  ["image/gif", [[0x47, 0x49, 0x46, 0x38, 0x37, 0x61], [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]]],
+]);
+
+/** Validate a file against size, MIME type, and file signature. */
+function validateFile(file: File): { valid: boolean; error?: string } {
+  if (file.size === 0) {
+    return { valid: false, error: "File is empty." };
+  }
+
+  if (file.size > MAX_FILE_SIZE) {
+    const maxMb = MAX_FILE_SIZE / (1024 * 1024);
+    return { valid: false, error: `File size exceeds ${maxMb} MB limit.` };
+  }
+
+  // Client-provided MIME type is a hint; we verify actual content below.
+  const declaredType = file.type?.toLowerCase();
+  if (!declaredType || !ALLOWED_MIME_TYPES.has(declaredType)) {
+    return { valid: false, error: "Unsupported file type. Allowed: JPEG, PNG, WebP, GIF." };
+  }
+
+  return { valid: true };
+}
+
+/** Verify file signature (magic bytes) matches declared MIME type. */
+async function verifyFileSignature(file: File, declaredType: string): Promise<boolean> {
+  const signatures = FILE_SIGNATURES.get(declaredType);
+  if (!signatures || signatures.length === 0) {
+    // No signature defined for this type (should not happen with our allowed types).
+    return false;
+  }
+
+  // Read the first bytes of the file.
+  const maxSignatureLength = Math.max(...signatures.map((s) => s.length));
+  const headerBytes = await file.slice(0, maxSignatureLength).arrayBuffer();
+  const header = new Uint8Array(headerBytes);
+
+  // Check if any signature matches.
+  for (const signature of signatures) {
+    let matches = true;
+    for (let i = 0; i < signature.length; i++) {
+      if (signature[i] === -1) {
+        // Wildcard: skip this byte (e.g., RIFF size field).
+        continue;
+      }
+      if (header[i] !== signature[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return true;
+  }
+
+  return false;
+}
+
 function cloudinaryConfig() {
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim();
   const uploadPreset = process.env.CLOUDINARY_UPLOAD_PRESET?.trim();
@@ -86,9 +160,30 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Request did not contain a valid multipart form body." }, { status: 400 });
   }
 
-  const files = formData.getAll("files").filter((entry): entry is File => entry instanceof File && entry.size > 0);
+  const files = formData.getAll("files").filter((entry): entry is File => entry instanceof File);
   if (!files.length) {
     return NextResponse.json({ error: "Please select at least one image file." }, { status: 400 });
+  }
+
+  if (files.length > MAX_FILES) {
+    return NextResponse.json({ error: `Too many files. Maximum ${MAX_FILES} files per request.` }, { status: 400 });
+  }
+
+  // Validate each file before uploading.
+  for (const file of files) {
+    const validation = validateFile(file);
+    if (!validation.valid) {
+      return NextResponse.json({ error: validation.error }, { status: 400 });
+    }
+
+    // Verify file signature matches declared MIME type.
+    const declaredType = file.type?.toLowerCase();
+    if (declaredType) {
+      const signatureValid = await verifyFileSignature(file, declaredType);
+      if (!signatureValid) {
+        return NextResponse.json({ error: "File content does not match declared type." }, { status: 400 });
+      }
+    }
   }
 
   try {

@@ -1,0 +1,91 @@
+import { JSDOM } from "jsdom";
+const dom = new JSDOM("<!doctype html><div id=root></div>", { pretendToBeVisual: true, url: "http://localhost/" });
+for (const k of ["window","document","navigator","HTMLElement","HTMLInputElement","Event","MouseEvent","SubmitEvent","FormData","Node","getComputedStyle","requestAnimationFrame","cancelAnimationFrame"]) {
+  try { globalThis[k] = dom.window[k]; } catch { Object.defineProperty(globalThis, k, { value: dom.window[k], configurable: true }); }
+}
+globalThis.IS_REACT_ACT_ENVIRONMENT = false;
+const React = (await import("react")).default;
+const { createRoot } = await import("react-dom/client");
+const { startTransition, useActionState, useState } = React;
+const h = React.createElement;
+const wait = (ms=30) => new Promise(r => setTimeout(r, ms));
+
+function type(el, value) {
+  const proto = Object.getPrototypeOf(el);
+  Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+  el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+}
+function click(el) { el.click(); }
+
+// Server action that always fails with a validation error (like placeOrderAction on bad input).
+async function failingAction(_prev, formData) {
+  await wait(5);
+  return { error: "Please correct the highlighted checkout details.", seen: Object.fromEntries(formData.entries()) };
+}
+
+// A) Current (Phase 4B) style: uncontrolled defaultValue + defaultChecked radios inside <form action>.
+function Uncontrolled() {
+  const [state, action] = useActionState(failingAction, {});
+  return h("form", { action, id: "A" },
+    h("input", { name: "fullName", id: "A-name", defaultValue: "" }),
+    h("input", { type: "radio", name: "pm", value: "COD", defaultChecked: true, id: "A-cod" }),
+    h("input", { type: "radio", name: "pm", value: "PAYMOB", id: "A-pay" }),
+    h("button", { type: "submit", id: "A-submit" }, "go"),
+    h("p", { id: "A-err" }, state.error ?? ""));
+}
+
+// B) Phase 4C candidate: everything controlled by one useState model, <form action> kept.
+function Controlled() {
+  const [state, action] = useActionState(failingAction, {});
+  const [v, setV] = useState({ fullName: "", pm: "COD" });
+  return h("form", { action, id: "B" },
+    h("input", { name: "fullName", id: "B-name", value: v.fullName, onChange: (e) => setV(c => ({ ...c, fullName: e.target.value })) }),
+    h("input", { type: "radio", name: "pm", value: "COD", checked: v.pm === "COD", onChange: () => setV(c => ({ ...c, pm: "COD" })), id: "B-cod" }),
+    h("input", { type: "radio", name: "pm", value: "PAYMOB", checked: v.pm === "PAYMOB", onChange: () => setV(c => ({ ...c, pm: "PAYMOB" })), id: "B-pay" }),
+    h("input", { type: "hidden", name: "lat", value: "30.04" }),
+    h("button", { type: "submit", id: "B-submit" }, "go"),
+    h("p", { id: "B-err" }, state.error ?? ""));
+}
+
+
+let dispatches = 0;
+async function countingAction(prev, formData) { dispatches += 1; return failingAction(prev, formData); }
+
+// C) Candidate: controlled model + <form action> KEPT (pre-hydration fallback) + onSubmit that takes over.
+function Candidate() {
+  const [state, action, pending] = useActionState(countingAction, {});
+  const [v, setV] = useState({ fullName: "", pm: "COD" });
+  function onSubmit(e) {
+    e.preventDefault();
+    const data = new FormData(e.currentTarget);
+    startTransition(() => action(data));
+  }
+  return h("form", { action, onSubmit, id: "C" },
+    h("input", { name: "fullName", id: "C-name", value: v.fullName, onChange: (e) => setV(c => ({ ...c, fullName: e.target.value })) }),
+    h("input", { type: "radio", name: "pm", value: "COD", checked: v.pm === "COD", onChange: () => setV(c => ({ ...c, pm: "COD" })), id: "C-cod" }),
+    h("input", { type: "radio", name: "pm", value: "PAYMOB", checked: v.pm === "PAYMOB", onChange: () => setV(c => ({ ...c, pm: "PAYMOB" })), id: "C-pay" }),
+    h("input", { type: "hidden", name: "lat", value: "30.04" }),
+    h("button", { type: "submit", id: "C-submit", disabled: pending }, pending ? "pending" : "go"),
+    h("p", { id: "C-err" }, state.error ?? ""),
+    h("p", { id: "C-seen" }, JSON.stringify(state.seen ?? {})));
+}
+
+const root = createRoot(document.getElementById("root"));
+root.render(h(Candidate));
+await wait(50);
+type(document.getElementById("C-name"), "Nora Ali");
+click(document.getElementById("C-pay"));
+await wait(30);
+const form = document.getElementById("C");
+form.requestSubmit();
+await wait(1);
+console.log("while in flight  -> button text:", document.getElementById("C-submit").textContent, "| disabled:", document.getElementById("C-submit").disabled);
+await wait(120);
+console.log("AFTER failed #1  :", JSON.stringify(document.getElementById("C-name").value), "| PAYMOB checked:", document.getElementById("C-pay").checked, "| COD checked:", document.getElementById("C-cod").checked, "| dispatches:", dispatches);
+console.log("server received  :", document.getElementById("C-seen").textContent);
+type(document.getElementById("C-name"), "Nora Ali Hassan");
+await wait(20);
+form.requestSubmit();
+await wait(120);
+console.log("AFTER retry #2   :", JSON.stringify(document.getElementById("C-name").value), "| PAYMOB checked:", document.getElementById("C-pay").checked, "| dispatches:", dispatches, "| button:", document.getElementById("C-submit").textContent);
+process.exit(0);

@@ -1,0 +1,28 @@
+{
+ "_comment": "SHA-256 of every migration.sql as committed in Phase 8 (32798ee). Applied migrations are immutable: correct mistakes with a NEW additive migration.",
+ "migrations": {
+  "20260803201036_init": "211046bad59f9da259be82a18a4db15b1f235275b26756e855564b5a9524bee4",
+  "20260806125148_add_user_based_tables": "33974ae0ef625d7388a67367260ab140bb2169fb5a5b72c8ac9b9a1c35aa5c41",
+  "20260810100309_add_cart": "80d9c7d8579fac02c474079afe9e0f88149cf6b77de3b1d551b1a499f95afc75",
+  "20260814214100_cart_identity_constraints": "647621de138092bf06ba06fbbda196efa46bac692032ad02c6a5e98e9bc8a71d",
+  "20260814223000_add_orders": "57b7559ed33aea5f199293264288df0ca7ab3e21d4402f9650677b5d6fbced7f",
+  "20260815111500_add_cart_version": "f123d4716a3f4b0f10821d79d8f4636fc89ed3b6169357df7e1c027ce0da8c7d",
+  "20260815153000_catalog_variants_inventory": "cd2aeef9176918cbd74b81bb9bbf889f939f82669a5699914bff82b2b6efce7e",
+  "20260815183000_commerce_engine": "c4653beb34924866ca72ff79769ac17d0a1dd52b021faece5846dbdad3e7c83f",
+  "20260815193000_admin_inventory_paymob": "5ab889f938fd591ddbc2a206dfa838cfc4beb8114272ed7871d7d9e4469ef2c4",
+  "20260815203000_production_integrity_constraints": "7d0b715a749b4e0a6dc0eaaf408ff98776bff5b5720f9c28f7b31b853097eaf2",
+  "20260816090000_catalog_visibility_and_sort_price": "d05aaae4bd811f00fdb140601236cf7caf2798bc3cef271d6b72fcabf08bd4f6",
+  "20260819090000_add_notifications": "5e7158e8c7f24c6b5439b190639ba2ef85c303363317428901ddf5d90ea5c16b",
+  "20260822120000_add_support_messaging": "ae69cd536702d3a2ec117b3db67fac4bf11a596e6dcbc86ea403b1a49ccca568",
+  "20260823190000_payment_single_collection_guard": "4c8f19f5f86c7bb3c8bb3e7cc0937a317740630892d8ae3ef6f085d8d5bac9ba",
+  "20261024090000_inventory_reason_sale": "48528c5e320d4edd3dd67accd523d8c6ea113608f627d5845dfba43422e7c385",
+  "20261128090000_add_address_book": "b49633dd409d663be79432b091ef5356fe841833b6d9570f2bf1c7258a5d842d",
+  "20261213090000_payment_reconciliation_and_refunds": "c288dad8b02fdd4e5bebd9a2725767f7a670d31400fcbcd5c7ab72e6f97b7fc0",
+  "20261215090000_refund_recording_operations": "8876c890e2fc1733a50c12d1130ff03e76943477ce1f10d661a16f5ee6c64354",
+  "20261215091000_reconciliation_note_checks": "cff01dd2b36671052c6d826099d63fbdf354c13854e6a35c771f9f383656167c",
+  "20261216090000_notification_types": "e857705872bfa9a2f13206af62a2fcfcf5e331bce86b934987886a4fdb815720",
+  "20261216091000_notification_infrastructure": "3819e2bc30aa8549c3b3ffe73122f8ae8105a03cb02133591e940491633ba126",
+  "20261217090000_support_types": "da639e94c7a7953efb466c32ba319f6b6e1e23c83c58198711f8b7c87ba92def",
+  "20261217091000_support_customer_conversations": "7924b233194e4b2456dbdb8fb962e6a003dfe37ec6df79e9f02d2e81f18aeeb2"
+ }
+}

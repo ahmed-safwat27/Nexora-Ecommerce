@@ -59,6 +59,8 @@ describe("isPublicStorefrontPath", () => {
       "/categories/clothing",
       "/cart",
       "/search",
+      "/api/locale",
+      "/api/search",
       "/robots.txt",
       "/sitemap.xml",
       "/images/product.jpg",
@@ -76,6 +78,15 @@ describe("isPublicStorefrontPath", () => {
       "/checkout",
       "/order/123",
       "/images-private",
+      "/api/locale/admin",
+      "/api/locale/",
+      "/api/locales",
+      "/api/searchx",
+      "/api/search/",
+      "/API/locale",
+      "/api/search/export",
+      "/api/admin/notifications",
+      "/api/support/conversation",
     ]) {
       assert.equal(isPublicStorefrontPath(pathname), false, pathname);
     }

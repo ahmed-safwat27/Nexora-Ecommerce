@@ -49,3 +49,9 @@ Thumbs.db
 
 # Turbo/Turbopack cache
 .turbo
+
+# Phase 9 QA rig: throwaway self-signed TLS key/cert, generated locally, never committed
+scripts/phase9-qa/tls/
+
+# Competition-preview QA: throw-away TLS material
+scripts/preview-qa/tls/

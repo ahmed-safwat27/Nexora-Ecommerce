@@ -21,3 +21,11 @@ export const SERVER_URL = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3
  */
 export const GOOGLE_MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || "";
 export const isGoogleMapsConfigured = () => GOOGLE_MAPS_API_KEY.trim().length > 0;
+
+/**
+ * A variant (or product) with this many units or fewer — but more than zero —
+ * is presented as "low stock". Single source of truth for every product and
+ * availability component. Presentation only: checkout and stock claims never
+ * read it.
+ */
+export const LOW_STOCK_THRESHOLD = 5;

@@ -1,22 +1,34 @@
 "use server";
 
 import { randomBytes } from "node:crypto";
+import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { auth } from "@/auth";
+import { deductVariantStock } from "@/lib/admin/inventory";
 import { buildTrustedCheckoutSummary, CommerceError } from "@/lib/commerce/checkout";
 import { getPaymentProvider, isPaymobEnabled } from "@/lib/payments";
 import { prisma } from "@/lib/prisma";
 import { reportServerError } from "@/lib/observability";
 import { parseOptionalLocation } from "@/lib/commerce/location";
-import { buildNewOrderNotification } from "@/lib/notifications";
-import { checkoutSchema, orderIdSchema, shippingAddressSchema, type ShippingAddress } from "@/lib/validators";
+import { notifyOrderPlaced, notifyStockChange } from "@/lib/notifications/events";
+import { echoSubmittedValues, type SubmittedCheckoutValues } from "@/lib/checkout/form-state";
+import { getAddress } from "@/lib/addresses/address-book";
+import { saveCheckoutAddressForOrder, type CheckoutSaveOutcome } from "@/lib/addresses/checkout-save";
+import { addressIdSchema, checkoutSchema, orderIdSchema, shippingAddressSchema, type ShippingAddress } from "@/lib/validators";
 
-export type CheckoutActionState = { error?: string; fieldErrors?: Record<string, string[]> };
+/**
+ * `values` echoes the customer's own submitted text fields and payment method
+ * on every failure, so the form can never lose them (see
+ * `lib/checkout/form-state.ts`). It never contains the checkout key,
+ * coordinates, or anything server-side. `error` is always a curated message:
+ * no stack traces, database errors or secrets are ever returned.
+ */
+export type CheckoutActionState = { error?: string; fieldErrors?: Record<string, string[]>; values?: SubmittedCheckoutValues };
 type SelectedMethod = "COD" | "PAYMOB";
 type CreatedOrder = { id: string; redirectUrl?: string };
 
 function checkoutFromFormData(formData: FormData) {
-  return { fullName: formData.get("fullName"), address: formData.get("address"), city: formData.get("city"), postalCode: formData.get("postalCode"), country: formData.get("country"), phone: formData.get("phone"), paymentMethod: formData.get("paymentMethod"), shippingMethod: formData.get("shippingMethod"), checkoutKey: formData.get("checkoutKey") };
+  return { fullName: formData.get("fullName"), address: formData.get("address"), city: formData.get("city"), postalCode: formData.get("postalCode"), country: formData.get("country"), phone: formData.get("phone"), deliveryNotes: formData.get("deliveryNotes"), paymentMethod: formData.get("paymentMethod"), shippingMethod: formData.get("shippingMethod"), checkoutKey: formData.get("checkoutKey") };
 }
 function orderNumber() { return `NX-${randomBytes(6).toString("hex").toUpperCase()}`; }
 function splitName(fullName: string) { const [firstName, ...rest] = fullName.trim().split(/\s+/); return { firstName, lastName: rest.join(" ") || firstName }; }
@@ -69,15 +81,18 @@ async function createOrder(userId: string, checkoutKey: string, address: Shippin
       if (repeated) return repeated.id;
       const summary = await buildTrustedCheckoutSummary(userId, { client: tx, rejectChanges: true });
       if (summary.currency !== "EGP") throw new CommerceError("CART_CHANGED", "Checkout currency must be EGP.");
+      const number = orderNumber();
       for (const item of summary.items) {
-        const claimed = await tx.productVariant.updateMany({ where: { id: item.variantId, productId: item.productId, status: "ACTIVE", stock: { gte: item.quantity } }, data: { stock: { decrement: item.quantity } } });
-        if (claimed.count !== 1) throw new CommerceError("STOCK_CHANGED", `${item.name} · ${item.variantName} became unavailable. Review your cart and try again.`);
+        // Atomic conditional decrement (stock >= quantity) + its InventoryTransaction, in this same transaction.
+        const deducted = await deductVariantStock(tx, { variantId: item.variantId, productId: item.productId, quantity: item.quantity, actorId: userId, reason: "SALE", note: `Order ${number}` });
+        if (!deducted) throw new CommerceError("STOCK_CHANGED", `${item.name} · ${item.variantName} became unavailable. Review your cart and try again.`);
+        // Phase 7: a sale that crosses the low-stock line (or empties the variant) alerts administrators, in this same transaction.
+        await notifyStockChange(tx, { variantId: item.variantId, ledgerId: deducted.ledgerId, stockBefore: deducted.stockBefore, stockAfter: deducted.stockAfter });
       }
       if (summary.couponId && summary.couponUsedCount !== null) {
         const used = await tx.coupon.updateMany({ where: { id: summary.couponId, usedCount: summary.couponUsedCount, isActive: true, OR: [{ usageLimit: null }, { usageLimit: { gt: summary.couponUsedCount } }] }, data: { usedCount: { increment: 1 } } });
         if (used.count !== 1) throw new CommerceError("COUPON_INVALID", "This coupon was exhausted while you were ordering. Review your cart and try again.");
       }
-      const number = orderNumber();
       const order = await tx.order.create({ data: {
         orderNumber: number, checkoutKey, userId, shippingAddress: address, paymentMethod: method === "COD" ? "COD" : "ONLINE", shippingMethod: "STANDARD", currency: summary.currency,
         subtotal: summary.subtotal, discountPrice: summary.discountPrice, shippingPrice: summary.shippingPrice, taxPrice: summary.taxPrice, totalPrice: summary.totalPrice, couponCode: summary.couponCode,
@@ -90,22 +105,18 @@ async function createOrder(userId: string, checkoutKey: string, address: Shippin
       } else {
         await tx.payment.create({ data: { orderId: order.id, provider: "PAYMOB", method: "ONLINE", status: "PENDING", amount: summary.totalPrice, currency: summary.currency, idempotencyKey: checkoutKey } });
       }
-      // Notify every current Admin of the new order in the same transaction
-      // as the order itself, so a rollback (stock/coupon/cart conflict)
-      // never leaves an orphaned notification, and a commit never leaves an
-      // order without one. `skipDuplicates` plus the unique (userId,
-      // orderId, type) constraint make this safe if this transaction is
-      // ever retried after a serialization failure.
-      const admins = await tx.user.findMany({ where: { role: "ADMIN" }, select: { id: true } });
-      if (admins.length > 0) {
-        await tx.notification.createMany({
-          data: admins.map((admin) => buildNewOrderNotification(admin.id, { orderId: order.id, orderNumber: order.orderNumber, totalPrice: summary.totalPrice, currency: summary.currency })),
-          skipDuplicates: true,
-        });
-      }
+      // Phase 7: notify the customer (order placed) and every administrator (new order) in the same transaction as the order
+      // itself, so a rollback (stock/coupon/cart conflict) never leaves an orphaned notification and a commit never leaves an
+      // order without one. Each notification has a stable event identity (UNIQUE userId + dedupeKey, ON CONFLICT DO NOTHING),
+      // so a transaction retried after a serialization failure cannot duplicate them. A replay of the same checkoutKey returns
+      // above before reaching this point.
+      await notifyOrderPlaced(tx, { id: order.id, userId, orderNumber: order.orderNumber, totalPrice: summary.totalPrice, currency: summary.currency, paymentMethod: method === "COD" ? "COD" : "ONLINE" });
       const cleared = await tx.cart.updateMany({ where: { id: summary.cartId, userId, version: summary.cartVersion }, data: { items: [], itemsPrice: "0.00", discountPrice: "0.00", shippingPrice: "0.00", taxPrice: "0.00", totalPrice: "0.00", couponCode: null, currency: "EGP", version: { increment: 1 } } });
       if (cleared.count !== 1) throw new CommerceError("CART_CHANGED", "Your cart changed while the order was being created. Review it and try again.");
-      await tx.user.update({ where: { id: userId }, data: { address } });
+      // Phase 4D: the checkout address is deliberately NOT written back to the customer's saved address.
+      // It used to replace `User.address` after every order, silently overwriting the default address
+      // (and its map pin). Saving a checkout address is an explicit address-book action (Phase 4E); the
+      // order keeps its own immutable `shippingAddress` snapshot either way.
       console.info("commerce.order.created", { orderId: order.id, orderNumber: order.orderNumber, paymentMethod: method, currency: summary.currency });
       return order.id;
     }, { isolationLevel: "Serializable" });
@@ -120,22 +131,45 @@ async function createOrder(userId: string, checkoutKey: string, address: Shippin
   }
 }
 
+function checkoutFailure(formData: FormData, error: string, fieldErrors?: Record<string, string[]>): CheckoutActionState {
+  return { error, ...(fieldErrors ? { fieldErrors } : {}), values: echoSubmittedValues(formData) };
+}
+
 export async function placeOrderAction(_state: CheckoutActionState, formData: FormData): Promise<CheckoutActionState> {
   const session = await auth();
-  if (!session?.user?.id) return { error: "Please sign in before placing your order." };
+  if (!session?.user?.id) return checkoutFailure(formData, "Please sign in before placing your order.");
   const parsed = checkoutSchema.safeParse(checkoutFromFormData(formData));
-  if (!parsed.success) return { error: "Please correct the highlighted checkout details.", fieldErrors: parsed.error.flatten().fieldErrors };
+  if (!parsed.success) return checkoutFailure(formData, "Please correct the highlighted checkout details.", parsed.error.flatten().fieldErrors);
+  // Phase 4E: a submitted saved-address id is only ever a claim. It is checked against the signed-in
+  // customer here, and an id that is malformed, missing or another customer's gets the same generic answer.
+  // It never supplies address contents: the order address below is the validated form, edits included.
+  const rawSavedAddressId = formData.get("savedAddressId");
+  if (typeof rawSavedAddressId === "string" && rawSavedAddressId.trim() !== "") {
+    const savedAddressId = addressIdSchema.safeParse(rawSavedAddressId);
+    const owned = savedAddressId.success ? await getAddress(session.user.id, savedAddressId.data) : null;
+    if (!owned) return checkoutFailure(formData, "We couldn't find that address.");
+  }
   const baseAddress = shippingAddressSchema.parse(parsed.data);
   const location = parseOptionalLocation(formData);
   const address: ShippingAddress = location ? shippingAddressSchema.parse({ ...baseAddress, ...location }) : baseAddress;
   let result: CreatedOrder;
   try { result = await createOrder(session.user.id, parsed.data.checkoutKey, address, parsed.data.paymentMethod); }
   catch (error) {
-    if (error instanceof CommerceError) return { error: error.message };
+    if (error instanceof CommerceError) return checkoutFailure(formData, error.message);
     reportServerError("commerce.order.creation_failed", { userId: session.user.id }, error);
-    return { error: "Unable to create your order right now. Please try again." };
+    return checkoutFailure(formData, "Unable to create your order right now. Please try again.");
   }
-  redirect(result.redirectUrl ?? `/order/${result.id}`);
+  // Phase 4E: saving the address is opt-in (`saveAddress=true` is sent only by the checked box) and happens only
+  // after the order is committed, so it can never block, change or roll back the order or its snapshot.
+  // Phase 4F: the save is bound to the order this request RESOLVED to. `createOrder` returns the existing order for
+  // a repeated checkout key, so the address is saved only if the submitted one is exactly that order's committed
+  // snapshot, and it is saved from the snapshot (see `saveCheckoutAddressForOrder`).
+  let saveOutcome: CheckoutSaveOutcome | undefined;
+  if (formData.get("saveAddress") === "true") {
+    saveOutcome = await saveCheckoutAddressForOrder(session.user.id, result.id, address);
+    if (saveOutcome === "saved") { revalidatePath("/account/addresses"); revalidatePath("/account/profile"); }
+  }
+  redirect(result.redirectUrl ?? `/order/${result.id}${saveOutcome ? `?addressSave=${saveOutcome}` : ""}`);
 }
 
 export async function retryPaymobPaymentAction(formData: FormData): Promise<void> {
@@ -143,7 +177,7 @@ export async function retryPaymobPaymentAction(formData: FormData): Promise<void
   const id = orderIdSchema.safeParse(formData.get("orderId"));
   const key = orderIdSchema.safeParse(formData.get("idempotencyKey"));
   if (!id.success || !key.success) redirect("/account/orders");
-  const order = await prisma.order.findFirst({ where: { id: id.data, userId: session.user.id, status: "PENDING", paymentMethod: "ONLINE", currency: "EGP" }, select: { id: true, totalPrice: true } });
+  const order = await prisma.order.findFirst({ where: { id: id.data, userId: session.user.id, status: "PENDING", paymentMethod: "ONLINE", currency: "EGP", payments: { none: { status: "CANCELLED" } } }, select: { id: true, totalPrice: true } });
   if (!order) redirect(`/order/${id.data}`);
   await prisma.payment.upsert({ where: { orderId_idempotencyKey: { orderId: order.id, idempotencyKey: key.data } }, update: {}, create: { orderId: order.id, provider: "PAYMOB", method: "ONLINE", status: "PENDING", amount: order.totalPrice, currency: "EGP", idempotencyKey: key.data } });
   const url = await startPaymobAttempt(order.id, key.data);

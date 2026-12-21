@@ -1,246 +1,168 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
+import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { AlertCircleIcon, Loader2Icon, SearchIcon } from "lucide-react";
 
+import { Pagination } from "@/components/shared/catalog/pagination";
 import ProductList from "@/components/shared/product/product-list";
 import { buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
-import { useDebouncedValue } from "@/lib/hooks/use-debounced-value";
+import { CATALOG_SORTS, type CatalogQuery, type CatalogSort } from "@/lib/catalog-utils";
 import {
-  CATALOG_SORTS,
-  catalogUrl,
-  type CatalogQuery,
-  type CatalogSort,
-} from "@/lib/catalog-utils";
-import { parseProducts, type Product } from "@/lib/validators";
+  CatalogSearchController,
+  type RawCatalogResult,
+} from "@/lib/catalog-search-controller";
+import { formatProductsFound, getTranslations, type Locale, type TranslationKey } from "@/lib/i18n";
 
-const sortLabels: Record<CatalogSort, string> = {
-  newest: "Newest",
-  "price-low": "Price: low to high",
-  "price-high": "Price: high to low",
-  rating: "Highest rated",
+const sortLabelKeys: Record<CatalogSort, TranslationKey> = {
+  newest: "sortNewest",
+  "price-low": "sortPriceLow",
+  "price-high": "sortPriceHigh",
 };
 
-// Typing pauses for this long before a search request goes out. Long
-// enough to avoid a request per keystroke, short enough that the UI still
-// feels instant.
-const SEARCH_DEBOUNCE_MS = 300;
+async function fetchJson(url: string, signal: AbortSignal): Promise<RawCatalogResult> {
+  const response = await fetch(url, { signal });
+  if (!response.ok) throw new Error("Search request failed");
+  return (await response.json()) as RawCatalogResult;
+}
 
-type Category = { id: string; name: string; slug: string };
+function replaceUrl(url: string) {
+  window.history.replaceState(window.history.state, "", url);
+}
 
-type CatalogResult = {
-  products: Product[];
-  categories: Category[];
-  page: number;
-  totalPages: number;
-  totalProducts: number;
-};
-
-// Shape returned by both the initial server render and the /api/search
-// JSON endpoint: identical to CatalogResult, except `products` has crossed
-// a serialization boundary (Date -> ISO string), so it needs `parseProducts`
-// before it can be treated as `Product[]`.
-type RawCatalogResult = Omit<CatalogResult, "products"> & { products: unknown[] };
-
+/**
+ * Live catalog listing. All search state lives in a `CatalogSearchController`
+ * (see lib/catalog-search-controller.ts); this component only renders it.
+ *
+ * The server page passes `initialQuery`/`initialResult` for the current URL.
+ * When the server renders a *new* snapshot while this component stays
+ * mounted (e.g. the header search is submitted while already on `/search`),
+ * the controller adopts it, so the input, results and URL never disagree.
+ */
 export function CatalogSearch({
   initialQuery,
   initialResult,
+  locale,
 }: {
   initialQuery: CatalogQuery;
   initialResult: RawCatalogResult;
+  locale: Locale;
 }) {
-  const [q, setQ] = useState(initialQuery.q);
-  const [category, setCategory] = useState(initialQuery.category);
-  const [sort, setSort] = useState<CatalogSort>(initialQuery.sort);
-  const debouncedQ = useDebouncedValue(q, SEARCH_DEBOUNCE_MS);
+  const t = getTranslations(locale);
+  const [controller] = useState(() => new CatalogSearchController(initialQuery, initialResult, { fetchJson, replaceUrl }));
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
 
-  const [result, setResult] = useState<CatalogResult>(() => ({
-    ...initialResult,
-    products: parseProducts(initialResult.products),
-  }));
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState(false);
+  useEffect(() => { controller.adoptServer(initialQuery, initialResult); }, [controller, initialQuery, initialResult]);
+  useEffect(() => () => controller.dispose(), [controller]);
 
-  // Tracks the query the current `result` reflects, so identical
-  // filter changes (e.g. re-selecting the same sort) don't refire.
-  const appliedRef = useRef(initialQuery);
-  // Aborts the in-flight request when a newer one starts, so a slow
-  // response for an old query can never overwrite a newer one.
-  const abortRef = useRef<AbortController | null>(null);
+  const { q, category, sort, result, applied, isLoading, error } = state;
 
-  const runSearch = useCallback((query: CatalogQuery) => {
-    const applied = appliedRef.current;
-    if (applied.q === query.q && applied.category === query.category && applied.sort === query.sort && applied.page === query.page) {
-      return;
-    }
-    appliedRef.current = query;
-
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setIsLoading(true);
-    setError(false);
-
-    const params = new URLSearchParams();
-    if (query.q) params.set("q", query.q);
-    if (query.category) params.set("category", query.category);
-    if (query.sort !== "newest") params.set("sort", query.sort);
-    if (query.page > 1) params.set("page", String(query.page));
-
-    fetch(`/api/search?${params.toString()}`, { signal: controller.signal })
-      .then((response) => {
-        if (!response.ok) throw new Error("Search request failed");
-        return response.json() as Promise<RawCatalogResult>;
-      })
-      .then((data) => {
-        setResult({ ...data, products: parseProducts(data.products) });
-        setIsLoading(false);
-        const url = catalogUrl(query, data.page);
-        window.history.replaceState(window.history.state, "", url);
-      })
-      .catch((fetchError: unknown) => {
-        if (fetchError instanceof DOMException && fetchError.name === "AbortError") return;
-        setIsLoading(false);
-        setError(true);
-      });
-  }, []);
-
-  // Skips the effect's very first run: on mount, `debouncedQ`/`category`/
-  // `sort` already equal `initialQuery`, and the server already rendered
-  // `initialResult` for the full `initialQuery` (including its page, which
-  // may not be 1). Without this guard the effect below would still fire
-  // once on mount with `page` hardcoded to 1, firing a redundant
-  // `/api/search` request that duplicates the SSR data and silently
-  // resets the user off a deep-linked page (e.g. `/search?page=3`).
-  const isFirstRun = useRef(true);
-
-  // Debounced text search and immediate filter changes both funnel
-  // through the same effect, always resetting back to page 1.
+  // After a page change, bring the new results into view and move focus to
+  // the results heading so keyboard and screen-reader users start there.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const pageChangeRequested = useRef(false);
   useEffect(() => {
-    if (isFirstRun.current) {
-      isFirstRun.current = false;
-      return;
-    }
-    runSearch({ q: debouncedQ, category, sort, page: 1 });
-  }, [debouncedQ, category, sort, runSearch]);
+    if (!pageChangeRequested.current || isLoading) return;
+    pageChangeRequested.current = false;
+    headingRef.current?.scrollIntoView({ block: "start" });
+    headingRef.current?.focus({ preventScroll: true });
+  }, [result, isLoading]);
 
-  const goToPage = (page: number) => {
-    runSearch({ q, category, sort, page });
+  const onNavigate = (page: number, event: MouseEvent<HTMLAnchorElement>) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    event.preventDefault();
+    pageChangeRequested.current = true;
+    controller.goToPage(page);
   };
 
   const hasFilters = q || category || sort !== "newest";
-  const clearFilters = () => {
-    setQ("");
-    setCategory("");
-    setSort("newest");
-  };
+  const pagerParams = { q: applied.q, category: applied.category, sort: applied.sort === "newest" ? undefined : applied.sort };
 
   return (
     <>
       <section className="rounded-3xl border bg-card p-5 sm:p-8">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary">Nexora catalog</p>
-          <h1 className="mt-2 text-4xl font-black tracking-tight">Find your next object.</h1>
+          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary-text">{t.catalogEyebrow}</p>
+          <h1 className="mt-2 text-4xl font-black tracking-tight">{t.catalogTitle}</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            Search product names, descriptions, brands, categories, or an exact SKU. Filters stay in the URL so you can return or share them.
+            {t.catalogIntro}
           </p>
         </div>
         <form
           action="/search"
-          onSubmit={(event) => event.preventDefault()}
-          className="mt-5 grid gap-3 md:grid-cols-[1fr_12rem_13rem_auto]"
+          onSubmit={(event) => { event.preventDefault(); controller.flush(); }}
+          className="mt-5 grid gap-3 md:grid-cols-2 lg:grid-cols-[1fr_12rem_13rem_auto]"
         >
-          <label className="relative">
-            <span className="sr-only">Search products</span>
-            <SearchIcon className="pointer-events-none absolute left-3 top-3 size-4 text-muted-foreground" />
+          <label className="relative md:col-span-2 lg:col-span-1">
+            <span className="sr-only">{t.searchProducts}</span>
+            <SearchIcon aria-hidden="true" className="pointer-events-none absolute start-3 top-3 pointer-coarse:top-3.5 size-4 text-muted-foreground" />
             <Input
               type="search"
               name="q"
               value={q}
-              onChange={(event) => setQ(event.target.value)}
-              placeholder="Search name, brand, or category"
-              className="pl-9"
+              onChange={(event) => controller.setQuery(event.target.value)}
+              placeholder={t.searchNameBrandCategory}
+              className="ps-9"
               aria-describedby="search-status"
             />
           </label>
           <label>
-            <span className="sr-only">Category</span>
-            <Select name="category" value={category} onChange={(event) => setCategory(event.target.value)}>
-              <option value="">All categories</option>
+            <span className="sr-only">{t.categories}</span>
+            <Select name="category" value={category} onChange={(event) => controller.setCategory(event.target.value)}>
+              <option value="">{t.allCategories}</option>
               {result.categories.map((c) => <option key={c.id} value={c.slug}>{c.name}</option>)}
             </Select>
           </label>
           <label>
-            <span className="sr-only">Sort products</span>
-            <Select name="sort" value={sort} onChange={(event) => setSort(event.target.value as CatalogSort)}>
-              {CATALOG_SORTS.map((s) => <option key={s} value={s}>{sortLabels[s]}</option>)}
+            <span className="sr-only">{t.sortProducts}</span>
+            <Select name="sort" value={sort} onChange={(event) => controller.setSort(event.target.value as CatalogSort)}>
+              {CATALOG_SORTS.map((s) => <option key={s} value={s}>{t[sortLabelKeys[s]]}</option>)}
             </Select>
           </label>
-          <button type="submit" className={buttonVariants({ size: "lg" })}>Apply</button>
+          <button type="submit" className={buttonVariants({ size: "lg", className: "md:col-span-2 lg:col-span-1" })}>{t.apply}</button>
         </form>
       </section>
 
       <section>
         <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h2 className="text-2xl font-bold">
-              {q ? `Results for “${q}”` : "All products"}
+            <h2 ref={headingRef} tabIndex={-1} dir="auto" className="text-2xl font-bold outline-none">
+              {applied.q ? `${t.resultsFor} “${applied.q}”` : t.allProducts}
             </h2>
             <p id="search-status" role="status" aria-live="polite" className="flex items-center gap-1.5 text-sm text-muted-foreground">
               {isLoading ? <Loader2Icon aria-hidden="true" className="size-3.5 animate-spin" /> : null}
-              {isLoading ? "Searching…" : `${result.totalProducts} product${result.totalProducts === 1 ? "" : "s"} found`}
+              {isLoading ? t.searching : formatProductsFound(locale, result.totalProducts)}
             </p>
           </div>
           {hasFilters ? (
-            <button type="button" onClick={clearFilters} className={buttonVariants({ variant: "ghost" })}>
-              Clear filters
+            <button type="button" onClick={() => controller.clearFilters()} className={buttonVariants({ variant: "ghost" })}>
+              {t.clearFilters}
             </button>
           ) : null}
         </div>
 
         {error ? (
-          <div role="alert" className="mb-5 flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+          <div role="alert" className="mb-5 flex items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive-text">
             <AlertCircleIcon aria-hidden="true" className="size-4 shrink-0" />
-            Something went wrong loading results. Showing the last successful results — try adjusting your search again.
+            {t.searchLoadError}
           </div>
         ) : null}
 
         <div aria-busy={isLoading} className={isLoading ? "opacity-60 transition-opacity" : "transition-opacity"}>
-          <ProductList products={result.products} emptyQuery={q} />
+          <ProductList products={result.products} emptyQuery={applied.q} locale={locale} />
         </div>
       </section>
 
-      {result.totalPages > 1 ? (
-        <nav aria-label="Product result pages" className="flex items-center justify-between border-t pt-6">
-          <Link
-            href={catalogUrl({ q, category, sort, page: result.page }, Math.max(1, result.page - 1))}
-            aria-disabled={result.page === 1}
-            onClick={(event) => {
-              event.preventDefault();
-              if (result.page > 1) goToPage(result.page - 1);
-            }}
-            className={buttonVariants({ variant: "outline", className: result.page === 1 ? "pointer-events-none opacity-50" : undefined })}
-          >
-            Previous
-          </Link>
-          <span className="text-sm text-muted-foreground">Page {result.page} of {result.totalPages}</span>
-          <Link
-            href={catalogUrl({ q, category, sort, page: result.page }, Math.min(result.totalPages, result.page + 1))}
-            aria-disabled={result.page === result.totalPages}
-            onClick={(event) => {
-              event.preventDefault();
-              if (result.page < result.totalPages) goToPage(result.page + 1);
-            }}
-            className={buttonVariants({ variant: "outline", className: result.page === result.totalPages ? "pointer-events-none opacity-50" : undefined })}
-          >
-            Next
-          </Link>
-        </nav>
-      ) : null}
+      <Pagination
+        currentPage={result.page}
+        totalPages={result.totalPages}
+        basePath="/search"
+        params={pagerParams}
+        locale={locale}
+        label={t.productResultPages}
+        onNavigate={onNavigate}
+      />
     </>
   );
 }

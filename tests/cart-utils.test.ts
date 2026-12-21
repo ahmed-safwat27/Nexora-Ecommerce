@@ -96,3 +96,24 @@ describe("cart utilities", () => {
     );
   });
 });
+
+describe("cart snapshot change detection (TASK-003 metadata refresh)", () => {
+  const totals = { itemsPrice: "10.00", shippingPrice: "75.00", taxPrice: "0.00", totalPrice: "85.00", discountPrice: "0.00", currency: "EGP", couponCode: null };
+  const snapshot = (item: CartItem) => ({ items: [item], ...totals });
+
+  it("reports no change for an identical snapshot", () => {
+    assert.equal(cartSnapshotChanged([baseItem], totals, snapshot({ ...baseItem })), false);
+  });
+
+  for (const [field, value] of [
+    ["name", "Renamed Product"],
+    ["slug", "renamed-product"],
+    ["image", "/new-image.jpg"],
+    ["sku", "NEW-SKU"],
+    ["variantName", "Large"],
+  ] as const) {
+    it(`detects a display-only change to ${field} so the refreshed line gets persisted`, () => {
+      assert.equal(cartSnapshotChanged([baseItem], totals, snapshot({ ...baseItem, [field]: value })), true);
+    });
+  }
+});

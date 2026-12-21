@@ -7,6 +7,8 @@ import { Loader2Icon, SearchIcon } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { useDebouncedValue } from "@/lib/hooks/use-debounced-value";
 import { parseProducts, type Product } from "@/lib/validators";
+import { getComboboxKeyResult } from "@/lib/combobox-keys";
+import { formatProductsFound, getTranslations, type Locale } from "@/lib/i18n";
 
 const SEARCH_DEBOUNCE_MS = 300;
 const SUGGESTION_LIMIT = 5;
@@ -18,7 +20,8 @@ const SUGGESTION_LIMIT = 5;
  * still navigates to the full `/search` page — this only adds a fast
  * preview on top of that existing, shareable search flow.
  */
-export default function HeaderSearch() {
+export default function HeaderSearch({ locale }: { locale: Locale }) {
+  const t = getTranslations(locale);
   const router = useRouter();
   const listboxId = useId();
   const [q, setQ] = useState("");
@@ -77,12 +80,19 @@ export default function HeaderSearch() {
   }, [debouncedQ, runSuggestionSearch]);
 
   useEffect(() => {
-    function onClickOutside(event: MouseEvent) {
+    function onClickOutside(event: PointerEvent) {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) setOpen(false);
     }
-    document.addEventListener("mousedown", onClickOutside);
-    return () => document.removeEventListener("mousedown", onClickOutside);
+    document.addEventListener("pointerdown", onClickOutside);
+    return () => document.removeEventListener("pointerdown", onClickOutside);
   }, []);
+
+  // One source of truth for "is the popup shown": aria-expanded, aria-controls,
+  // keyboard handling and the rendered listbox all derive from it, so they can
+  // never disagree. The last option ("view all results") sits after the products.
+  const expanded = open && q.trim() !== "" && suggestions.length > 0;
+  const optionCount = suggestions.length + 1;
+  const viewAllIndex = suggestions.length;
 
   const goToSearch = (query: string) => {
     setOpen(false);
@@ -90,13 +100,24 @@ export default function HeaderSearch() {
   };
 
   return (
-    <div ref={containerRef} className="relative mx-auto hidden w-full max-w-md lg:block">
+    <div
+      ref={containerRef}
+      className="relative mx-auto hidden w-full min-w-0 max-w-md lg:block"
+      onBlur={(event) => {
+        // Tabbing away closes the popup (clicks keep focus via onMouseDown preventDefault).
+        if (!containerRef.current?.contains(event.relatedTarget as Node | null)) setOpen(false);
+      }}
+    >
       <form
         action="/search"
         role="search"
         onSubmit={(event) => {
           event.preventDefault();
-          if (activeIndex >= 0 && suggestions[activeIndex]) {
+          if (expanded && activeIndex === viewAllIndex) {
+            goToSearch(q.trim());
+            return;
+          }
+          if (expanded && activeIndex >= 0 && suggestions[activeIndex]) {
             router.push(`/product/${suggestions[activeIndex].slug}`);
             setOpen(false);
             return;
@@ -105,8 +126,8 @@ export default function HeaderSearch() {
         }}
       >
         <label className="relative block">
-          <span className="sr-only">Search products</span>
-          <SearchIcon className="pointer-events-none absolute left-3 top-2.5 size-4 text-muted-foreground" />
+          <span className="sr-only">{t.searchProducts}</span>
+          <SearchIcon aria-hidden="true" className="pointer-events-none absolute start-3 top-2.5 size-4 text-muted-foreground" />
           <Input
             type="search"
             name="q"
@@ -118,40 +139,37 @@ export default function HeaderSearch() {
             }}
             onFocus={() => setOpen(true)}
             onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                setOpen(false);
-                return;
-              }
-              if (!open || !suggestions.length) return;
-              if (event.key === "ArrowDown") {
-                event.preventDefault();
-                setActiveIndex((index) => (index + 1) % suggestions.length);
-              } else if (event.key === "ArrowUp") {
-                event.preventDefault();
-                setActiveIndex((index) => (index <= 0 ? suggestions.length - 1 : index - 1));
-              }
+              const result = getComboboxKeyResult(event.key, activeIndex, optionCount, expanded);
+              if (result.preventDefault) event.preventDefault();
+              if (result.activeIndex !== activeIndex) setActiveIndex(result.activeIndex);
+              if (result.close) setOpen(false);
             }}
-            placeholder="Search objects, categories, or SKU"
-            className="h-9 rounded-full bg-muted/50 pl-9"
+            placeholder={t.searchPlaceholder}
+            className="h-9 rounded-full bg-muted/50 ps-9"
             role="combobox"
-            aria-expanded={open && suggestions.length > 0}
-            aria-controls={listboxId}
+            aria-expanded={expanded}
+            aria-controls={expanded ? listboxId : undefined}
             aria-autocomplete="list"
-            aria-activedescendant={activeIndex >= 0 ? `${listboxId}-${activeIndex}` : undefined}
+            aria-activedescendant={expanded && activeIndex >= 0 ? `${listboxId}-${activeIndex}` : undefined}
             autoComplete="off"
           />
           {isLoading ? (
-            <Loader2Icon aria-hidden="true" className="absolute right-3 top-2.5 size-4 animate-spin text-muted-foreground" />
+            <Loader2Icon aria-hidden="true" className="absolute end-3 top-2.5 size-4 animate-spin text-muted-foreground" />
           ) : null}
         </label>
       </form>
 
-      {open && q.trim() && suggestions.length > 0 ? (
+      {/* Polite status: announces how many suggestions appeared (focus stays in the input). */}
+      <p role="status" className="sr-only">
+        {expanded ? formatProductsFound(locale, suggestions.length) : ""}
+      </p>
+
+      {expanded ? (
         <ul
           id={listboxId}
           role="listbox"
-          aria-label="Search suggestions"
-          className="absolute z-50 mt-2 w-full overflow-hidden rounded-xl border bg-popover shadow-lg"
+          aria-label={t.searchSuggestions}
+          className="absolute z-50 mt-2 w-full overflow-hidden rounded-xl border bg-popover shadow-popover"
         >
           {suggestions.map((product, index) => (
             <li key={product.id} role="presentation">
@@ -160,26 +178,31 @@ export default function HeaderSearch() {
                 role="option"
                 aria-selected={index === activeIndex}
                 type="button"
+                tabIndex={-1}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => {
                   setOpen(false);
                   router.push(`/product/${product.slug}`);
                 }}
-                className={`flex w-full items-center gap-3 px-3 py-2 text-left text-sm transition-colors hover:bg-muted ${index === activeIndex ? "bg-muted" : ""}`}
+                className={`flex min-h-11 w-full items-center gap-3 px-3 py-2 text-start text-sm transition-colors hover:bg-muted ${index === activeIndex ? "bg-muted" : ""}`}
               >
-                <span className="truncate font-medium">{product.name}</span>
-                <span className="ml-auto shrink-0 text-xs text-muted-foreground">{product.category}</span>
+                <span dir="auto" className="truncate font-medium">{product.name}</span>
+                <span dir="auto" className="ms-auto shrink-0 text-xs text-muted-foreground">{product.category}</span>
               </button>
             </li>
           ))}
           <li role="presentation" className="border-t">
             <button
+              id={`${listboxId}-${viewAllIndex}`}
+              role="option"
+              aria-selected={activeIndex === viewAllIndex}
               type="button"
+              tabIndex={-1}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => goToSearch(q.trim())}
-              className="w-full px-3 py-2 text-left text-sm font-medium text-primary hover:bg-muted"
+              className={`min-h-11 w-full px-3 py-2 text-start text-sm font-medium text-primary-text hover:bg-muted ${activeIndex === viewAllIndex ? "bg-muted" : ""}`}
             >
-              View all results for “{q.trim()}”
+              {t.viewAllResultsFor} <bdi dir="auto">“{q.trim()}”</bdi>
             </button>
           </li>
         </ul>

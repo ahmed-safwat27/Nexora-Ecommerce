@@ -1,9 +1,23 @@
 "use client";
 
 import Image, { type ImageProps } from "next/image";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { cn } from "@/lib/utils";
 import { ImageIcon } from "lucide-react";
+import { useT } from "@/components/shared/locale-provider";
+
+type ObjectFit = "cover" | "contain" | "fill" | "none" | "scale-down";
+
+// Static class names (Tailwind needs literals). Used instead of an inline object-fit style: an inline style attribute is
+// blocked by the CSP (`style-src-attr`). The class is merged LAST so the `objectFit` prop still wins over a caller's
+// `className`, exactly as the inline style did.
+const OBJECT_FIT_CLASS: Record<ObjectFit, string> = {
+  cover: "object-cover",
+  contain: "object-contain",
+  fill: "object-fill",
+  none: "object-none",
+  "scale-down": "object-scale-down",
+};
 
 /**
  * ResponsiveImage component with consistent sizing and error handling.
@@ -21,8 +35,9 @@ export function ResponsiveImage({
   objectFit = "contain",
   ...props
 }: ImageProps & {
-  objectFit?: "cover" | "contain" | "fill" | "none" | "scale-down";
+  objectFit?: ObjectFit;
 }) {
+  const { t } = useT();
   const [hasError, setHasError] = useState(false);
 
   const handleError = () => {
@@ -46,7 +61,7 @@ export function ResponsiveImage({
         <div className="flex flex-col items-center gap-2 p-4">
           <ImageIcon className="size-8 opacity-50" />
           <span className="text-xs text-muted-foreground">
-            Image unavailable
+            {t.imageUnavailable}
           </span>
         </div>
       </div>
@@ -59,8 +74,7 @@ export function ResponsiveImage({
       alt={alt}
       width={width}
       height={height}
-      className={cn("object-contain", className)}
-      style={{ objectFit }}
+      className={cn("object-contain", className, OBJECT_FIT_CLASS[objectFit])}
       sizes={sizes}
       priority={priority}
       fill={fill}
@@ -76,7 +90,7 @@ export function ResponsiveImage({
 export function ImageWithFallback({
   src,
   alt,
-  fallbackSrc = "/placeholder.png",
+  fallbackSrc = "/images/placeholder.svg",
   width,
   height,
   className,
@@ -87,17 +101,16 @@ export function ImageWithFallback({
   ...props
 }: ImageProps & {
   fallbackSrc?: string;
-  objectFit?: "cover" | "contain" | "fill" | "none" | "scale-down";
+  objectFit?: ObjectFit;
 }) {
-  const [currentSrc, setCurrentSrc] = useState(src);
-
-  useEffect(() => {
-    setCurrentSrc(src);
-  }, [src]);
+  // Track which source failed instead of mirroring `src` into state, so a new
+  // `src` prop automatically gets a fresh attempt without an effect.
+  const [failedSrc, setFailedSrc] = useState<typeof src | null>(null);
+  const currentSrc = failedSrc === src ? fallbackSrc : src;
 
   const handleError = () => {
     if (currentSrc !== fallbackSrc) {
-      setCurrentSrc(fallbackSrc);
+      setFailedSrc(src);
     }
   };
 
@@ -107,8 +120,7 @@ export function ImageWithFallback({
       alt={alt}
       width={width}
       height={height}
-      className={cn("object-contain", className)}
-      style={{ objectFit }}
+      className={cn("object-contain", className, OBJECT_FIT_CLASS[objectFit])}
       sizes={sizes}
       priority={priority}
       fill={fill}
@@ -129,15 +141,19 @@ export function AspectRatioImage({
   sizes,
   priority = false,
   objectFit = "contain",
+  imageClassName,
 }: {
   src: string;
   alt: string;
+  /** Extra classes for the `<img>` itself (e.g. padding inside a letterboxed frame). */
+  imageClassName?: string;
   aspectRatio?: "1/1" | "4/3" | "16/9" | "3/4" | "9/16" | "4/5" | "5/4";
   className?: string;
   sizes?: string;
   priority?: boolean;
-  objectFit?: "cover" | "contain" | "fill" | "none" | "scale-down";
+  objectFit?: ObjectFit;
 }) {
+  const { t } = useT();
   const [hasError, setHasError] = useState(false);
 
   const aspectRatioClasses = {
@@ -162,7 +178,7 @@ export function AspectRatioImage({
         <div className="flex flex-col items-center gap-2 p-4">
           <ImageIcon className="size-8 opacity-50" />
           <span className="text-xs text-muted-foreground">
-            Image unavailable
+            {t.imageUnavailable}
           </span>
         </div>
       </div>
@@ -183,8 +199,7 @@ export function AspectRatioImage({
         fill
         sizes={sizes}
         priority={priority}
-        className="object-contain"
-        style={{ objectFit }}
+        className={cn("object-contain", imageClassName, OBJECT_FIT_CLASS[objectFit])}
         onError={() => setHasError(true)}
       />
     </div>

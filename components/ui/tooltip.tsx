@@ -67,7 +67,7 @@ export function Tooltip({
       {isOpen && (
         <div
           role="tooltip"
-          className="absolute left-full top-0 z-50 ml-2 w-64 -translate-y-1/2 rounded-lg border bg-popover p-3 text-sm text-popover-foreground shadow-lg"
+          className="absolute start-full top-0 z-50 ms-2 w-64 -translate-y-1/2 rounded-lg border bg-popover p-3 text-sm text-popover-foreground shadow-popover"
         >
           {content}
         </div>

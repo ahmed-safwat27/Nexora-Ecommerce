@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { it } from "node:test";
 const databaseUrl=process.env.TEST_DATABASE_URL;
-it("persists payment-event idempotency, inventory audit, and concurrent stock claims in PostgreSQL",{skip:!databaseUrl},async()=>{
+it("persists payment-event idempotency, inventory audit, and concurrent stock claims in PostgreSQL",{skip: databaseUrl ? false : "TEST_DATABASE_URL is not set (PostgreSQL integration test)"},async()=>{
   const [{Pool},{PrismaPg},{PrismaClient}]=await Promise.all([import("pg"),import("@prisma/adapter-pg"),import("../../lib/generated/prisma/client")]);
   const pool=new Pool({connectionString:databaseUrl,max:4}); const prisma=new PrismaClient({adapter:new PrismaPg(pool)}); const suffix=randomUUID().slice(0,8); let userId="",categoryId="",productId="",variantId="",orderId="",paymentId="";
   try {

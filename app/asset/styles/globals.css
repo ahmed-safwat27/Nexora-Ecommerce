@@ -22,14 +22,88 @@
   --muted: #1e1e1e;
   --muted-foreground: #b3b3b3;
   --destructive: #ef4444;
-  --destructive-foreground: #ffffff;
+  --destructive-foreground: #1a0505;
   --border: #2a2a2a;
   --input: #2a2a2a;
-  --ring: #8a2be2;
+  --ring: var(--focus-ring);
   --surface-2: #1e1e1e;
   --success: #22c55e;
   --warning: #ff8c00;
   --radius: 0.75rem;
+
+  /* ------------------------------------------------------------------
+   * Nexora semantic design tokens (Phase 3A)
+   *
+   * Brand tokens above (--primary, --secondary, --accent, ...) are *fills*:
+   * buttons, badges, decorative shapes. They are unchanged.
+   *
+   * Text that must be readable at small sizes uses the separate *-text
+   * roles below, so brand fills never have to be altered to satisfy
+   * contrast. Every text/background pair is asserted in
+   * tests/contrast.test.ts using these actual values.
+   * ------------------------------------------------------------------ */
+
+  /* Surfaces: background < surface < surface-elevated (popover / surface-2) */
+  --surface: var(--card);
+  --surface-elevated: var(--popover);
+
+  /* Text roles. Muted text is --muted-foreground. */
+  --foreground-secondary: #d4d4d4;
+
+  /* Brand + status text roles (readable on background, surface, elevated
+     surface and on their own 10-15% tints). */
+  --primary-text: #b980ee;
+  --secondary-text: #00bfff;
+  --accent-text: #ff8c00;
+  --success-text: #22c55e;
+  --warning-text: #ff8c00;
+  --destructive-text: #f36e6e;
+  --info-text: #00bfff;
+
+  /* Status fills and the text that sits on them. */
+  --info: #00bfff;
+  --success-foreground: #052e16;
+  --warning-foreground: #160d02;
+  --info-foreground: #071217;
+
+  /* Focus indicator (WCAG 2.4.11 / 1.4.11: >= 3:1 against every surface). */
+  --focus-ring: #b980ee;
+
+  /* Footer is intentionally dark in BOTH themes: these are not overridden
+     in .light. */
+  --footer: #0d0d0f;
+  --footer-bottom: #0b0b0d;
+  --footer-foreground: #f5f5f5;
+  --footer-muted: #a8a8b3;
+  --footer-link: #d4d4d8;
+  --footer-link-hover: #ffffff;
+  --footer-border: #2a2a30;
+  --footer-ring: #b980ee;
+
+  /* Typography roles. Latin families resolve to the licensed font variable
+     when it exists (Fraunces / Work Sans / IBM Plex Mono, to be added later
+     via next/font/local) and otherwise to the system stack, so components
+     never need to change when the font files arrive. */
+  --font-display: var(--font-fraunces, ui-sans-serif, system-ui, sans-serif);
+  --font-body: var(--font-work-sans, ui-sans-serif, system-ui, sans-serif);
+  --font-technical: var(--font-plex-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+
+  /* Letter-spacing roles (zeroed for Arabic below). */
+  --tracking-eyebrow: 0.18em;
+  --tracking-display: -0.04em;
+
+  /* Line-height roles. Arabic needs more vertical room than Latin display
+     type (tall ascenders, dots and marks), so html[lang="ar"] raises them. */
+  --leading-display: 0.98;
+  --leading-heading: 1.15;
+
+  /* Motion */
+  --duration-fast: 150ms;
+  --duration-base: 200ms;
+  --duration-slow: 300ms;
+
+  /* Minimum comfortable touch target on coarse pointers. */
+  --touch-target: 2.75rem;
 
   --chart-1: #8a2be2;
   --chart-2: #00bfff;
@@ -63,17 +137,38 @@
   --primary: #7822ca;
   --primary-foreground: #ffffff;
   --secondary: #008fbd;
-  --secondary-foreground: #ffffff;
+  --secondary-foreground: #071217;
   --accent: #d96f00;
-  --accent-foreground: #ffffff;
+  --accent-foreground: #1a0f02;
   --muted: #ececef;
   --muted-foreground: #615c66;
   --destructive: #dc2626;
   --destructive-foreground: #ffffff;
   --border: #dedce1;
   --input: #d4d1d8;
-  --ring: #7822ca;
+  --ring: var(--focus-ring);
   --surface-2: #ececef;
+
+  --foreground-secondary: #3f3a45;
+
+  --primary-text: #7822ca;
+  --secondary-text: #006180;
+  --accent-text: #8c4800;
+  --success-text: #116630;
+  --warning-text: #924307;
+  --destructive-text: #ae1c1c;
+  --info-text: #035f92;
+
+  --success: #15803d;
+  --success-foreground: #ffffff;
+  --warning: #b45309;
+  --warning-foreground: #ffffff;
+  --info: #0369a1;
+  --info-foreground: #ffffff;
+  --destructive-foreground: #ffffff;
+
+  --focus-ring: #7822ca;
+
   --sidebar: #ffffff;
   --sidebar-foreground: #151218;
   --sidebar-primary: #7822ca;
@@ -85,10 +180,6 @@
 }
 
 @theme inline {
-
-  --font-heading: ui-sans-serif, system-ui, sans-serif;
-
-  --font-sans: ui-sans-serif, system-ui, sans-serif;
 
   --color-sidebar-ring: var(--sidebar-ring);
 
@@ -158,6 +249,54 @@
 
   --color-background: var(--background);
 
+  --color-surface: var(--surface);
+
+  --color-surface-elevated: var(--surface-elevated);
+
+  --color-foreground-secondary: var(--foreground-secondary);
+
+  --color-primary-text: var(--primary-text);
+
+  --color-secondary-text: var(--secondary-text);
+
+  --color-accent-text: var(--accent-text);
+
+  --color-success-text: var(--success-text);
+
+  --color-warning-text: var(--warning-text);
+
+  --color-destructive-text: var(--destructive-text);
+
+  --color-info-text: var(--info-text);
+
+  --color-info: var(--info);
+
+  --color-success-foreground: var(--success-foreground);
+
+  --color-warning-foreground: var(--warning-foreground);
+
+  --color-info-foreground: var(--info-foreground);
+
+  --color-destructive-foreground: var(--destructive-foreground);
+
+  --color-focus-ring: var(--focus-ring);
+
+  --color-footer: var(--footer);
+
+  --color-footer-bottom: var(--footer-bottom);
+
+  --color-footer-foreground: var(--footer-foreground);
+
+  --color-footer-muted: var(--footer-muted);
+
+  --color-footer-link: var(--footer-link);
+
+  --color-footer-link-hover: var(--footer-link-hover);
+
+  --color-footer-border: var(--footer-border);
+
+  --color-footer-ring: var(--footer-ring);
+
   --radius-sm: calc(var(--radius) * 0.6);
 
   --radius-md: calc(var(--radius) * 0.8);
@@ -173,9 +312,27 @@
   --radius-4xl: calc(var(--radius) * 2.6);
 }
 
+/* Fonts and elevation are declared in a NON-inline @theme on purpose.
+   `@theme inline` bakes literal values into the generated utilities, which
+   would make `font-sans` ignore the html[lang="ar"] override below. Here the
+   utilities emit var(--font-sans) -> var(--font-body), so the Arabic stack
+   set on <html> is honoured. */
+@theme {
+  --font-sans: var(--font-body);
+  --font-heading: var(--font-display);
+  --font-mono: var(--font-technical);
+
+  --shadow-surface: 0 1px 2px rgb(0 0 0 / 0.18);
+  --shadow-popover: 0 8px 24px -6px rgb(0 0 0 / 0.35), 0 2px 6px rgb(0 0 0 / 0.2);
+  --shadow-overlay: 0 20px 48px -12px rgb(0 0 0 / 0.5), 0 4px 12px rgb(0 0 0 / 0.25);
+
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border outline-ring;
   }
   body {
     @apply bg-background text-foreground antialiased;
@@ -186,6 +343,12 @@
   }
   html {
     @apply font-sans;
+  }
+  /* Single, full-contrast keyboard focus indicator. Components that draw
+     their own ring (Button, Input, ...) opt out with outline-none. */
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 }
 
@@ -198,4 +361,29 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Arabic activation. The role variables are overridden on <html>, which the
+   var() chain in @theme reads, so font-sans / font-heading follow the locale.
+   --font-noto-arabic is provided by next/font/local in app/layout.tsx. */
+html[lang="ar"] {
+  --font-body: var(--font-noto-arabic), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-noto-arabic), ui-sans-serif, system-ui, sans-serif;
+  --tracking-eyebrow: 0em;
+  --tracking-display: 0em;
+  --leading-display: 1.3;
+  --leading-heading: 1.4;
+}
+
+/* Arabic letters join; any positive or negative tracking breaks the joins.
+   Neutralise tracking utilities for Arabic UI text. Embedded Latin (marked
+   lang="en", e.g. the NEXORA wordmark) keeps its tracking. Unlayered on
+   purpose so it outranks Tailwind utilities. */
+html[lang="ar"] [class*="tracking-"]:not(:lang(en)) {
+  letter-spacing: normal;
+}
+
+/* Ensure form controls inherit direction-aware fonts */
+input, textarea, select, button {
+  font-family: inherit;
 }

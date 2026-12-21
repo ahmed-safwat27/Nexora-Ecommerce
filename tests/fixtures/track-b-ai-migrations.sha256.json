@@ -1,0 +1,8 @@
+{
+  "_note": "SHA-256 of the Track B (AI-1, AI-1.1, AI-2) migrations as committed at AI-2.1 a49ef64. Never edit: fix with a NEW migration.",
+  "migrations": {
+    "20261205090000_ai_foundation": "12440992259458b6e271ef949974f2248acca5d6a22820def30ed655645901ee",
+    "20261206090000_ai_quota_reservations": "6a761e33ec5be50853e76be35fb252a5165a791d41af3be35ce1bc4b2d41505d",
+    "20261213090000_ai_anonymous_sessions": "24b47207e052a94a28120a7a7dff9d4c5b203b73a5ec99698181095125be55f9"
+  }
+}

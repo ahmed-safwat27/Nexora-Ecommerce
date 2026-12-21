@@ -1,9 +1,12 @@
 import { Skeleton } from "@/components/ui/skeleton";
+import { getTranslations } from "@/lib/i18n";
+import { getLocale } from "@/lib/i18n-server";
 
 /** A filter-bar + list/table shaped skeleton, used by most Admin list pages. */
-export function AdminListLoading({ rows = 6 }: { rows?: number }) {
+export async function AdminListLoading({ rows = 6 }: { rows?: number }) {
+  const t = getTranslations(await getLocale());
   return (
-    <div aria-busy="true" aria-label="Loading">
+    <div aria-busy="true" aria-label={t.loadingShort}>
       <div className="flex items-center justify-between gap-4">
         <div>
           <Skeleton className="h-8 w-40" />
@@ -22,9 +25,10 @@ export function AdminListLoading({ rows = 6 }: { rows?: number }) {
 }
 
 /** A card-grid shaped skeleton, used by the Admin dashboard. */
-export function AdminDashboardLoading() {
+export async function AdminDashboardLoading() {
+  const t = getTranslations(await getLocale());
   return (
-    <div aria-busy="true" aria-label="Loading dashboard">
+    <div aria-busy="true" aria-label={t.loadingDashboard}>
       <div className="flex items-end justify-between gap-4">
         <div>
           <Skeleton className="h-8 w-56" />
@@ -43,9 +47,10 @@ export function AdminDashboardLoading() {
 }
 
 /** A single-record detail-page shaped skeleton, used by Admin order details. */
-export function AdminDetailLoading() {
+export async function AdminDetailLoading() {
+  const t = getTranslations(await getLocale());
   return (
-    <div aria-busy="true" aria-label="Loading order" className="space-y-6">
+    <div aria-busy="true" aria-label={t.loadingOrder} className="space-y-6">
       <Skeleton className="h-4 w-64" />
       <Skeleton className="h-40 rounded-xl" />
       <div className="grid gap-6 md:grid-cols-2">

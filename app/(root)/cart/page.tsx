@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCartCount } from "@/components/shared/cart-count-context";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 
@@ -21,6 +22,9 @@ import {
 } from "@/lib/actions/cart.actions";
 import { Input } from "@/components/ui/input";
 import type { CartItem } from "@/lib/validators";
+import { useT } from "@/components/shared/locale-provider";
+import { formatCount, formatMessage } from "@/lib/i18n";
+import { formatMoney, formatNumber } from "@/lib/format";
 import { FREE_SHIPPING_THRESHOLD } from "@/lib/constants/cart";
 import {
   Trash2Icon,
@@ -42,6 +46,12 @@ type CartPageState = {
 };
 
 export default function CartPage() {
+  const { t, locale, lm } = useT();
+  // Latest translations for the mount-only fetch effect (avoids refetching when the locale changes).
+  const i18n = useRef({ t, lm });
+  useEffect(() => {
+    i18n.current = { t, lm };
+  }, [t, lm]);
   const [cart, setCart] = useState<CartPageState | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isUpdating, setIsUpdating] = useState<string | null>(null);
@@ -50,6 +60,7 @@ export default function CartPage() {
   const [isApplyingCoupon, setIsApplyingCoupon] = useState(false);
 
   const toastManager = useToastManager();
+  const { syncFromCart } = useCartCount();
 
   // Load cart on mount
   useEffect(() => {
@@ -61,12 +72,13 @@ export default function CartPage() {
 
         if (isMounted) {
           if (result.success && result.cart) {
+        syncFromCart(result.cart);
             setCart(result.cart);
-            if (result.errors?.length) toastManager.add({ title: "Your cart was refreshed", description: result.errors.join(" "), type: "warning" });
+            if (result.errors?.length) toastManager.add({ title: i18n.current.t.cartRefreshed, description: result.errors.map(i18n.current.lm).join(" "), type: "warning" });
           } else if (result.message) {
             toastManager.add({
-              title: "Error",
-              description: result.message,
+              title: i18n.current.t.errorTitle,
+              description: i18n.current.lm(result.message),
               type: "error",
             });
           }
@@ -76,8 +88,8 @@ export default function CartPage() {
           console.error("Failed to load cart:", error);
 
           toastManager.add({
-            title: "Error",
-            description: "Unable to load cart. Please try again.",
+            title: i18n.current.t.errorTitle,
+            description: i18n.current.t.unableLoadCart,
             type: "error",
           });
         }
@@ -93,19 +105,20 @@ export default function CartPage() {
     return () => {
       isMounted = false;
     };
-  }, [toastManager]);
+  }, [toastManager, syncFromCart]);
 
   async function fetchCart() {
     try {
       const result = await getCart();
 
       if (result.success && result.cart) {
+        syncFromCart(result.cart);
         setCart(result.cart);
-        if (result.errors?.length) toastManager.add({ title: "Your cart was refreshed", description: result.errors.join(" "), type: "warning" });
+        if (result.errors?.length) toastManager.add({ title: t.cartRefreshed, description: result.errors.map(lm).join(" "), type: "warning" });
       } else if (result.message) {
         toastManager.add({
-          title: "Error",
-          description: result.message,
+          title: t.errorTitle,
+          description: lm(result.message),
           type: "error",
         });
 
@@ -114,8 +127,8 @@ export default function CartPage() {
       console.error("Failed to load cart:", error);
 
       toastManager.add({
-        title: "Error",
-        description: "Unable to load cart. Please try again.",
+        title: t.errorTitle,
+        description: t.unableLoadCart,
         type: "error",
       });
     } finally {
@@ -135,17 +148,18 @@ export default function CartPage() {
       const result = await updateCartItem(variantId, newQuantity);
 
       if (result.success && result.cart) {
+        syncFromCart(result.cart);
         setCart(result.cart);
 
         toastManager.add({
-          title: "Cart updated",
-          description: "Your cart has been updated.",
+          title: t.cartUpdated,
+          description: t.cartHasBeenUpdated,
           type: "success",
         });
       } else if (result.message) {
         toastManager.add({
-          title: "Unable to update",
-          description: result.message,
+          title: t.unableToUpdate,
+          description: lm(result.message),
           type: "error",
         });
 
@@ -156,8 +170,8 @@ export default function CartPage() {
       console.error("Update quantity failed:", error);
 
       toastManager.add({
-        title: "Error",
-        description: "Unable to update quantity. Please try again.",
+        title: t.errorTitle,
+        description: t.unableUpdateQuantity,
         type: "error",
       });
 
@@ -173,11 +187,12 @@ export default function CartPage() {
       const result = await removeCartItem(variantId);
 
       if (result.success && result.cart) {
+        syncFromCart(result.cart);
         setCart(result.cart);
 
         toastManager.add({
-          title: "Item removed",
-          description: "The item has been removed from your cart.",
+          title: t.itemRemoved,
+          description: t.itemRemovedText,
           type: "success",
         });
 
@@ -186,8 +201,8 @@ export default function CartPage() {
         }
       } else if (result.message) {
         toastManager.add({
-          title: "Unable to remove",
-          description: result.message,
+          title: t.unableToRemove,
+          description: lm(result.message),
           type: "error",
         });
 
@@ -197,8 +212,8 @@ export default function CartPage() {
       console.error("Remove item failed:", error);
 
       toastManager.add({
-        title: "Error",
-        description: "Unable to remove item. Please try again.",
+        title: t.errorTitle,
+        description: t.unableRemoveItem,
         type: "error",
       });
 
@@ -215,17 +230,18 @@ export default function CartPage() {
       const result = await clearCart();
 
       if (result.success && result.cart) {
+        syncFromCart(result.cart);
         setCart(result.cart);
 
         toastManager.add({
-          title: "Cart cleared",
-          description: "All items have been removed from your cart.",
+          title: t.cartCleared,
+          description: t.cartClearedText,
           type: "success",
         });
       } else if (result.message) {
         toastManager.add({
-          title: "Unable to clear",
-          description: result.message,
+          title: t.unableToClear,
+          description: lm(result.message),
           type: "error",
         });
 
@@ -235,8 +251,8 @@ export default function CartPage() {
       console.error("Clear cart failed:", error);
 
       toastManager.add({
-        title: "Error",
-        description: "Unable to clear your cart. Please try again.",
+        title: t.errorTitle,
+        description: t.unableClearCart,
         type: "error",
       });
 
@@ -251,11 +267,12 @@ export default function CartPage() {
     setIsApplyingCoupon(true);
     const result = await applyCouponToCart(couponInput);
     if (result.success && result.cart) {
+        syncFromCart(result.cart);
       setCart(result.cart);
       setCouponInput("");
-      toastManager.add({ title: "Coupon applied", description: result.message, type: "success" });
+      toastManager.add({ title: t.couponApplied, description: lm(result.message), type: "success" });
     } else {
-      toastManager.add({ title: "Coupon not applied", description: result.message, type: "error" });
+      toastManager.add({ title: t.couponNotApplied, description: lm(result.message), type: "error" });
     }
     setIsApplyingCoupon(false);
   }
@@ -263,14 +280,14 @@ export default function CartPage() {
   async function handleRemoveCoupon() {
     setIsApplyingCoupon(true);
     const result = await removeCouponFromCart();
-    if (result.success && result.cart) setCart(result.cart);
-    else toastManager.add({ title: "Coupon not removed", description: result.message, type: "error" });
+    if (result.success && result.cart) { syncFromCart(result.cart); setCart(result.cart); }
+    else toastManager.add({ title: t.couponNotRemoved, description: lm(result.message), type: "error" });
     setIsApplyingCoupon(false);
   }
 
   if (isLoading) {
     return (
-      <div className="mx-auto max-w-6xl space-y-6 py-4" aria-busy="true" aria-label="Loading your cart">
+      <div className="mx-auto max-w-6xl space-y-6 py-4" aria-busy="true"><span role="status" className="sr-only">{t.loadingYourCart}</span>
         <div className="space-y-2">
           <Skeleton className="h-3 w-40" />
           <Skeleton className="h-9 w-52" />
@@ -291,13 +308,13 @@ export default function CartPage() {
           </div>
 
           <div className="text-center">
-            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary">Your Nexora selection</p>
+            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary-text">{t.yourNexoraSelection}</p>
             <h1 className="mt-2 text-3xl font-black tracking-tight">
-              Nothing here yet.
+              {t.nothingHereYet}
             </h1>
 
             <p className="mt-2 text-muted-foreground">
-              Discover something worth carrying into the everyday.
+              {t.discoverSomething}
             </p>
           </div>
 
@@ -308,8 +325,8 @@ export default function CartPage() {
               className: "gap-2",
             })}
           >
-            <ArrowLeftIcon className="h-4 w-4" />
-            Explore the catalog
+            <ArrowLeftIcon className="h-4 w-4 rtl:rotate-180" />
+            {t.exploreTheCatalog}
           </Link>
         </div>
       </div>
@@ -328,18 +345,18 @@ export default function CartPage() {
               size: "icon",
               className: "mt-1 shrink-0",
             })}
-            aria-label="Back to home"
+            aria-label={t.backToHome}
           >
-            <ArrowLeftIcon className="h-4 w-4" />
+            <ArrowLeftIcon className="h-4 w-4 rtl:rotate-180" />
           </Link>
 
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary">Review before checkout</p>
+            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary-text">{t.reviewBeforeCheckout}</p>
             <h1 className="mt-1 text-3xl font-black tracking-tight">
-              Your cart
+              {t.yourCart}
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              {cart.items.reduce((sum, item) => sum + item.quantity, 0)} item{cart.items.reduce((sum, item) => sum + item.quantity, 0) === 1 ? "" : "s"} ready for checkout.
+              {formatCount(locale, "cartItemsReady", cart.items.reduce((sum, item) => sum + item.quantity, 0))}
             </p>
           </div>
         </div>
@@ -352,12 +369,12 @@ export default function CartPage() {
             className="mt-1 gap-2"
           >
             <Trash2Icon className="h-4 w-4" />
-            {isClearing ? "Clearing..." : "Clear Cart"}
+            {isClearing ? t.clearing : t.clearCart}
           </Button>
         )}
       </div>
 
-      <div className="grid gap-8 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-3">
         {/* Cart Items */}
         <div className="lg:col-span-2">
           <div className="flex flex-col gap-4">
@@ -392,7 +409,7 @@ export default function CartPage() {
                       </Link>
 
                       <p className="text-sm text-muted-foreground">
-                        {item.variantName} · {item.sku}
+                        {item.variantName} · <bdi dir="ltr">{item.sku}</bdi>
                       </p>
                     </div>
 
@@ -406,7 +423,7 @@ export default function CartPage() {
                         isUpdating === item.variantId
                       }
                       className="shrink-0"
-                      aria-label={`Remove ${item.name} from cart`}
+                      aria-label={formatMessage(t.removeItemFromCart, { name: item.name })}
                     >
                       <Trash2Icon className="h-4 w-4" />
                     </Button>
@@ -429,13 +446,13 @@ export default function CartPage() {
                           isUpdating === item.variantId ||
                           item.quantity <= 1
                         }
-                        aria-label={`Decrease ${item.name} quantity`}
+                        aria-label={formatMessage(t.decreaseItemQty, { name: item.name })}
                       >
                         <MinusIcon className="h-3 w-3" />
                       </Button>
 
                       <span className="w-8 text-center font-medium">
-                        {item.quantity}
+                        {formatNumber(locale, item.quantity)}
                       </span>
 
                       <Button
@@ -451,15 +468,15 @@ export default function CartPage() {
                         disabled={
                           isUpdating === item.variantId
                         }
-                        aria-label={`Increase ${item.name} quantity`}
+                        aria-label={formatMessage(t.increaseItemQty, { name: item.name })}
                       >
                         <PlusIcon className="h-3 w-3" />
                       </Button>
                     </div>
 
                     {/* Item Total */}
-                    <div className="text-right">
-                      <ProductPrice
+                    <div className="text-end">
+                      <ProductPrice locale={locale}
                         value={(
                           Number(item.price) * item.quantity
                         ).toFixed(2)}
@@ -468,11 +485,11 @@ export default function CartPage() {
 
                       {/* Changed p -> div to prevent nested <p> */}
                       <div className="text-xs text-muted-foreground">
-                        <ProductPrice
+                        <ProductPrice locale={locale}
                           value={item.price}
                           className="text-xs"
                         />{" "}
-                        each
+                        {t.each}
                       </div>
                     </div>
                   </div>
@@ -485,60 +502,55 @@ export default function CartPage() {
         {/* Order Summary */}
         <div className="lg:col-span-1">
           <div className="sticky top-4 rounded-lg border bg-card p-6">
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">Review</p>
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">{t.reviewLabel}</p>
             <h2 className="mb-4 mt-1 text-xl font-semibold">
-              Order summary
+              {t.orderSummary}
             </h2>
 
             <div className="flex flex-col gap-3 pb-4">
               <div className="flex justify-between text-sm">
                 <span className="text-muted-foreground">
-                  Items (
-                  {cart.items.reduce(
-                    (sum, item) => sum + item.quantity,
-                    0,
-                  )}
-                  )
+                  {formatMessage(t.itemsWithCount, { count: formatNumber(locale, cart.items.reduce((sum, item) => sum + item.quantity, 0)) })}
                 </span>
 
-                <ProductPrice value={cart.itemsPrice} />
+                <ProductPrice locale={locale} value={cart.itemsPrice} />
               </div>
 
               {cart.discountPrice !== "0.00" ? (
-                <div className="flex justify-between text-sm text-success">
-                  <span>Discount{cart.couponCode ? ` (${cart.couponCode})` : ""}</span>
-                  <span>-<ProductPrice value={cart.discountPrice} /></span>
+                <div className="flex justify-between text-sm text-success-text">
+                  <span>{t.discount}{cart.couponCode ? ` (${cart.couponCode})` : ""}</span>
+                  <span>-<ProductPrice locale={locale} value={cart.discountPrice} /></span>
                 </div>
               ) : null}
 
               <div className="flex justify-between text-sm">
                 <span className="text-muted-foreground">
-                  Shipping
+                  {t.shipping}
                 </span>
 
                 {cart.shippingPrice === "0.00" ? (
-                  <span className="font-medium text-success">
-                    FREE
+                  <span className="font-medium text-success-text">
+                    {t.freeLabel}
                   </span>
                 ) : (
-                  <ProductPrice value={cart.shippingPrice} />
+                  <ProductPrice locale={locale} value={cart.shippingPrice} />
                 )}
               </div>
 
               <div className="flex justify-between text-sm">
                 <span className="text-muted-foreground">
-                  Tax
+                  {t.tax}
                 </span>
 
-                <ProductPrice value={cart.taxPrice} />
+                <ProductPrice locale={locale} value={cart.taxPrice} />
               </div>
 
               <div className="my-2 border-t" />
 
               <div className="flex justify-between font-semibold">
-                <span>Total</span>
+                <span>{t.total}</span>
 
-                <ProductPrice
+                <ProductPrice locale={locale}
                   value={cart.totalPrice}
                   className="text-xl"
                 />
@@ -547,25 +559,20 @@ export default function CartPage() {
 
             {cart.couponCode ? (
               <div className="mb-4 flex items-center justify-between rounded-lg border border-success/30 bg-success/10 p-3 text-sm">
-                <span><strong>{cart.couponCode}</strong> applied</span>
-                <Button type="button" variant="ghost" size="sm" onClick={handleRemoveCoupon} disabled={isApplyingCoupon}>Remove</Button>
+                <span>{formatMessage(t.codeApplied, { code: cart.couponCode })}</span>
+                <Button type="button" variant="ghost" size="sm" onClick={handleRemoveCoupon} disabled={isApplyingCoupon}>{t.remove}</Button>
               </div>
             ) : (
               <form onSubmit={handleCoupon} className="mb-4 flex gap-2">
-                <label className="sr-only" htmlFor="couponCode">Coupon code</label>
-                <Input id="couponCode" value={couponInput} onChange={(event) => setCouponInput(event.target.value)} placeholder="Coupon code" autoComplete="off" />
-                <Button type="submit" variant="outline" disabled={isApplyingCoupon || !couponInput.trim()}>{isApplyingCoupon ? "Checking…" : "Apply"}</Button>
+                <label className="sr-only" htmlFor="couponCode">{t.couponCode}</label>
+                <Input id="couponCode" value={couponInput} onChange={(event) => setCouponInput(event.target.value)} placeholder={t.couponCode} autoComplete="off" />
+                <Button type="submit" variant="outline" disabled={isApplyingCoupon || !couponInput.trim()}>{isApplyingCoupon ? t.checking : t.apply}</Button>
               </form>
             )}
 
             {cart.shippingPrice !== "0.00" && (
               <p className="mb-4 text-xs text-muted-foreground">
-                Add $
-                {(
-                  Number(FREE_SHIPPING_THRESHOLD) -
-                  Number(cart.itemsPrice)
-                ).toFixed(2)}{" "}
-                more for free shipping
+                {formatMessage(t.addMoreForFreeShipping, { amount: formatMoney(locale, Number(FREE_SHIPPING_THRESHOLD) - Number(cart.itemsPrice), cart.currency) })}
               </p>
             )}
 
@@ -573,11 +580,11 @@ export default function CartPage() {
               href="/checkout"
               className={buttonVariants({ size: "lg", className: "w-full" })}
             >
-              Proceed to Checkout
+              {t.proceedToCheckout}
             </Link>
 
             <p className="mt-4 text-center text-xs text-muted-foreground">
-              Prices and availability are verified again at checkout.
+              {t.pricesVerifiedAtCheckout}
             </p>
           </div>
         </div>

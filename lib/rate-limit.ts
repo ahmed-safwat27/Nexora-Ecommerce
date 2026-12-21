@@ -165,8 +165,27 @@ export const RATE_LIMITS = {
   // for real instant-search usage (debounced keystrokes), not scraping.
   SEARCH_PER_IP: { windowMs: 60_000, max: 90 } satisfies RateLimitConfig,
 
+  // Language switch: anonymous and DB-free (it only sets a validated cookie), so a
+  // small per-IP bound is enough. Far above any real use of a language toggle.
+  LOCALE_PER_IP: { windowMs: 60_000, max: 30 } satisfies RateLimitConfig,
+
   // Support messages: authenticated, so keyed by user ID rather than IP.
   // Bounds one customer flooding their own conversation (and, downstream,
   // the Admin unread counters / inbox).
   SUPPORT_MESSAGE_PER_USER: { windowMs: 60_000, max: 10, blockMs: 5 * 60_000 } satisfies RateLimitConfig,
+
+  // Support (Phase 8). All keyed by user ID (never by forwarded headers). In-memory and per-instance like every limiter in this file:
+  // with several instances each one counts separately, so the effective ceiling is max x instances (documented in docs/customer-support.md).
+  // New conversations are the scarcest resource (each one lands in the shared inbox and notifies every administrator).
+  SUPPORT_CREATE_PER_USER: { windowMs: 60 * 60_000, max: 5, blockMs: 15 * 60_000 } satisfies RateLimitConfig,
+  SUPPORT_ADMIN_MESSAGE_PER_USER: { windowMs: 60_000, max: 30, blockMs: 60_000 } satisfies RateLimitConfig,
+  SUPPORT_STATUS_PER_USER: { windowMs: 60_000, max: 30, blockMs: 60_000 } satisfies RateLimitConfig,
+  // Mark-read (customer and admin): one cheap conditional UPDATE, sent when a thread is opened or new messages arrive.
+  SUPPORT_READ_PER_USER: { windowMs: 60_000, max: 120, blockMs: 30_000 } satisfies RateLimitConfig,
+
+  // Notifications (Phase 7): authenticated, keyed by user ID and audience. Reads cover the badge poll (one cheap count per
+  // minute per open tab) plus list opens and "load more"; writes cover mark-read and mark-all-read. Both are far above real use
+  // and exist to bound a script or a runaway client loop, with a short block so a legitimate user recovers quickly.
+  NOTIFICATIONS_READ_PER_USER: { windowMs: 60_000, max: 120, blockMs: 30_000 } satisfies RateLimitConfig,
+  NOTIFICATIONS_WRITE_PER_USER: { windowMs: 60_000, max: 60, blockMs: 30_000 } satisfies RateLimitConfig,
 } as const;

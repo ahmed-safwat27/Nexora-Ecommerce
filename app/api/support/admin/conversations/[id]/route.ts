@@ -1,58 +1,32 @@
-import { auth } from "@/auth";
-import { isAdminRole } from "@/lib/auth-utils";
+import { getAdminActorId } from "@/lib/admin/authz";
 import { prisma } from "@/lib/prisma";
-import { SUPPORT_MESSAGE_PAGE_SIZE } from "@/lib/support";
-import { conversationIdSchema } from "@/lib/validators";
+import { consumeRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import { NO_STORE, parseMessageWindow } from "@/lib/support/http";
+import { getAdminConversation, listAdminMessages } from "@/lib/support/queries";
+import { parseConversationId } from "@/lib/support/validation";
 
 export const runtime = "nodejs";
 
 /**
- * Backs the Admin conversation detail panel's poll. Any authorized Admin
- * may read any conversation (see sendAdminReplyAction for the same access
- * model) — the ID comes from the route, but authorization is the database
- * role check below, not the ID's presence.
+ * Admin thread poll / history for one conversation (same ?afterSeq / ?beforeSeq contract as the customer route).
+ * Any administrator may read any conversation (shared inbox, no assignment). The ADMIN role is re-read from the database on every
+ * request; a customer (or a demoted administrator) gets 403 whatever id they ask for, so the route cannot be used to probe ids.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const session = await auth();
-  if (!session?.user?.id) return new Response("Unauthorized", { status: 401 });
+  const adminId = await getAdminActorId();
+  if (!adminId) return new Response("Forbidden", { status: 403, headers: NO_STORE });
 
-  const user = await prisma.user.findUnique({ where: { id: session.user.id }, select: { role: true } });
-  if (!isAdminRole(user?.role)) return new Response("Forbidden", { status: 403 });
-
-  const id = conversationIdSchema.safeParse((await params).id);
-  if (!id.success) return new Response("Invalid conversation ID", { status: 400 });
-
-  const { searchParams } = new URL(request.url);
-  const before = searchParams.get("before");
-  const beforeDate = before ? new Date(before) : null;
-  if (before && (!beforeDate || Number.isNaN(beforeDate.getTime()))) {
-    return new Response("Invalid cursor", { status: 400 });
+  if (!consumeRateLimit(`support:admin-read:${adminId}`, RATE_LIMITS.SUPPORT_READ_PER_USER).allowed) {
+    return new Response("Too many requests", { status: 429, headers: NO_STORE });
   }
 
-  const conversation = await prisma.supportConversation.findUnique({
-    where: { id: id.data },
-    select: { id: true, status: true, adminUnreadCount: true, customer: { select: { name: true, email: true } } },
-  });
-  if (!conversation) return new Response("Not found", { status: 404 });
+  const window = parseMessageWindow(new URL(request.url).searchParams);
+  if (!window.ok) return new Response("Invalid request", { status: 400, headers: NO_STORE });
 
-  const rows = await prisma.supportMessage.findMany({
-    where: { conversationId: conversation.id, ...(beforeDate ? { createdAt: { lt: beforeDate } } : {}) },
-    orderBy: { createdAt: "desc" },
-    take: SUPPORT_MESSAGE_PAGE_SIZE + 1,
-    select: { id: true, content: true, senderRole: true, createdAt: true, readAt: true },
-  });
+  const conversationId = parseConversationId((await params).id);
+  const conversation = conversationId ? await getAdminConversation(prisma, conversationId) : null;
+  if (!conversationId || !conversation) return new Response("Not found", { status: 404, headers: NO_STORE });
 
-  const hasMore = rows.length > SUPPORT_MESSAGE_PAGE_SIZE;
-  const messages = rows.slice(0, SUPPORT_MESSAGE_PAGE_SIZE).reverse();
-
-  return Response.json({
-    conversation: {
-      id: conversation.id,
-      status: conversation.status,
-      unreadCount: conversation.adminUnreadCount,
-      customer: conversation.customer,
-    },
-    messages,
-    hasMore,
-  });
+  const { messages, hasEarlier } = await listAdminMessages(prisma, conversationId, window.window);
+  return Response.json({ conversation, messages, hasEarlier }, { headers: NO_STORE });
 }

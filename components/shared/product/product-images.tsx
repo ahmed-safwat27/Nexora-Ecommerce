@@ -1,110 +1,117 @@
 "use client";
-import { useState } from "react";
+import { useId, useRef, useState, type KeyboardEvent } from "react";
 import Image from "next/image";
+import { ImageIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useT } from "@/components/shared/locale-provider";
+import { formatMessage, isRtl } from "@/lib/i18n";
+import { formatNumber } from "@/lib/format";
+import { getGalleryTarget } from "@/lib/gallery-keys";
 
+function ImageFallback({ label, compact = false }: { label?: string; compact?: boolean }) {
+  return (
+    <div data-testid="image-fallback" className="absolute inset-0 flex items-center justify-center bg-muted text-muted-foreground">
+      <div className="flex flex-col items-center gap-2 p-2">
+        <ImageIcon aria-hidden="true" className={cn("opacity-50", compact ? "size-6" : "size-12")} />
+        {label ? <span className="text-sm">{label}</span> : null}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Product gallery: one large image plus a tablist of thumbnails.
+ *
+ * - Roving tabindex: only the selected thumbnail is a tab stop; arrow keys,
+ *   Home and End select *and move focus to* the new thumbnail, so focus and
+ *   selection never diverge. Arrow direction mirrors in RTL.
+ * - Load failures are tracked per image index, so one broken image never
+ *   changes how any other image renders.
+ * - Photos use `object-contain` so the product is never cropped.
+ */
 export default function ProductImages({ images, alt }: { images: string[]; alt: string }) {
+  const { t, locale } = useT();
+  const rtl = isRtl(locale);
+  const uid = useId();
+  const panelId = `${uid}-panel`;
+  const captionId = `${uid}-caption`;
+  const tabId = (index: number) => `${uid}-tab-${index}`;
   const [current, setCurrent] = useState(0);
-  const [imageError, setImageError] = useState<number | null>(null);
+  const [failed, setFailed] = useState<ReadonlySet<number>>(() => new Set());
+  const thumbRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const multiple = images.length > 1;
 
-  function select(index: number) {
-    const normalized = (index + images.length) % images.length;
-    setCurrent(normalized);
+  const markFailed = (index: number) => setFailed((previous) => (previous.has(index) ? previous : new Set(previous).add(index)));
+
+  function select(index: number, moveFocus = false) {
+    setCurrent(index);
+    if (moveFocus) thumbRefs.current[index]?.focus();
   }
 
-  const handleImageError = (index: number) => {
-    setImageError(index);
-  };
+  function onKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    const target = getGalleryTarget(event.key, current, images.length, rtl);
+    if (target === null) return;
+    event.preventDefault();
+    select(target, true);
+  }
+
+  const caption = formatMessage(t.imageOfTotal, { alt, n: formatNumber(locale, current + 1), total: formatNumber(locale, images.length) });
+  const mainSrc = images[current];
 
   return (
     <div className="space-y-3">
-      {/* Main image */}
+      <span id={captionId} className="sr-only">{caption}</span>
       <div
-        id="product-gallery-panel"
-        role="tabpanel"
-        aria-label={`${alt}, image ${current + 1} of ${images.length}`}
+        id={panelId}
+        role={multiple ? "tabpanel" : "group"}
+        aria-labelledby={captionId}
         className="relative aspect-[4/5] overflow-hidden rounded-2xl border bg-muted sm:aspect-square"
       >
-        {imageError === current ? (
-          <div className="absolute inset-0 flex items-center justify-center bg-muted text-muted-foreground">
-            <div className="flex flex-col items-center gap-2 p-4">
-              <svg className="size-12 opacity-50" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-              </svg>
-              <span className="text-sm">Image unavailable</span>
-            </div>
-          </div>
+        {!mainSrc || failed.has(current) ? (
+          <ImageFallback label={t.imageUnavailable} />
         ) : (
           <Image
-            src={images[current]}
-            alt={`${alt} — view ${current + 1}`}
+            src={mainSrc}
+            alt={formatMessage(t.imageViewN, { alt, n: formatNumber(locale, current + 1) })}
             fill
-            priority
+            priority={current === 0}
             sizes="(min-width: 1024px) 52vw, 100vw"
-            className="object-cover"
-            onError={() => handleImageError(current)}
+            className="object-contain p-3 sm:p-6"
+            onError={() => markFailed(current)}
           />
         )}
       </div>
 
-      {/* Thumbnail navigation */}
-      {images.length > 1 ? (
-        <div
-          className="flex gap-2 overflow-x-auto pb-1"
-          role="tablist"
-          aria-label={`${alt} image gallery`}
-        >
-          {images.map((image, index) => (
-            <button
-              key={`${image}-${index}`}
-              type="button"
-              role="tab"
-              aria-selected={index === current}
-              aria-controls="product-gallery-panel"
-              tabIndex={index === current ? 0 : -1}
-              aria-label={`Show view ${index + 1} of ${images.length}`}
-              onClick={() => setCurrent(index)}
-              onKeyDown={(event) => {
-                if (event.key === "ArrowRight") {
-                  event.preventDefault();
-                  select(current + 1);
-                }
-                if (event.key === "ArrowLeft") {
-                  event.preventDefault();
-                  select(current - 1);
-                }
-                if (event.key === "Home") {
-                  event.preventDefault();
-                  select(0);
-                }
-                if (event.key === "End") {
-                  event.preventDefault();
-                  select(images.length - 1);
-                }
-              }}
-              className={cn(
-                "relative size-20 shrink-0 overflow-hidden rounded-lg border-2 bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-                index === current ? "border-primary" : "border-transparent hover:border-border"
-              )}
-            >
-              {imageError === index ? (
-                <div className="flex size-full items-center justify-center bg-muted text-muted-foreground">
-                  <svg className="size-6 opacity-50" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                  </svg>
-                </div>
-              ) : (
-                <Image
-                  src={image}
-                  alt=""
-                  fill
-                  sizes="80px"
-                  className="object-cover"
-                  onError={() => handleImageError(index)}
-                />
-              )}
-            </button>
-          ))}
+      {multiple ? (
+        <div className="flex gap-2 overflow-x-auto p-1" role="tablist" aria-label={formatMessage(t.imageGalleryLabel, { alt })}>
+          {images.map((image, index) => {
+            const selected = index === current;
+            return (
+              <button
+                key={`${image}-${index}`}
+                ref={(node) => { thumbRefs.current[index] = node; }}
+                id={tabId(index)}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={panelId}
+                tabIndex={selected ? 0 : -1}
+                aria-label={formatMessage(t.showViewOf, { n: formatNumber(locale, index + 1), total: formatNumber(locale, images.length) })}
+                onClick={() => select(index)}
+                onKeyDown={onKeyDown}
+                className={cn(
+                  "relative size-20 shrink-0 overflow-hidden rounded-lg border-2 bg-muted outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                  selected ? "border-primary ring-2 ring-primary/30" : "border-transparent opacity-75 hover:border-border hover:opacity-100",
+                )}
+              >
+                {failed.has(index) ? (
+                  <ImageFallback compact />
+                ) : (
+                  <Image src={image} alt="" fill sizes="80px" className="object-contain p-1" onError={() => markFailed(index)} />
+                )}
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>

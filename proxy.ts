@@ -4,10 +4,13 @@ import NextAuth from "next-auth";
 
 import { authConfig } from "@/auth.config";
 import {
+  UNAUTHENTICATED_API_BODY,
   getSafeCallbackUrl,
+  isApiPath,
   isPublicWebhookPath,
   isPublicStorefrontPath,
 } from "@/lib/auth-utils";
+import { getCanonicalListingRedirect } from "@/lib/catalog-utils";
 import { applySecurityHeaders } from "@/lib/security-headers";
 
 // Deliberately built from the edge-safe `authConfig`, not imported from
@@ -48,6 +51,15 @@ export default auth((request: NextRequest) => {
     return response;
   };
 
+  // Canonical listing URLs (`?page=1`, `?page=abc`, retired `?sort=rating`, ...)
+  // get a real HTTP redirect here, before rendering starts. Pure string work,
+  // no database access. Only GET/HEAD; data-dependent redirects (out-of-range
+  // pages) stay in the page, which runs before its own Suspense boundary.
+  if (request.method === "GET" || request.method === "HEAD") {
+    const canonical = getCanonicalListingRedirect(pathname, nextUrl.searchParams);
+    if (canonical) return secure(NextResponse.redirect(new URL(canonical, request.url), 308));
+  }
+
   if (isApiAuthRoute || isAuthRoute || isPublicRoute || isVerifiedPaymentWebhook) {
     return secure(NextResponse.next({ request: { headers: requestHeaders } }));
   }
@@ -55,6 +67,10 @@ export default auth((request: NextRequest) => {
   const authRequest = request as RequestWithAuth;
 
   if (!authRequest.auth?.user) {
+    // Protected JSON API: answer with 401 JSON, never an HTML redirect. `no-store` keeps intermediaries from caching it.
+    if (isApiPath(pathname)) {
+      return secure(NextResponse.json(UNAUTHENTICATED_API_BODY, { status: 401, headers: { "Cache-Control": "no-store" } }));
+    }
     const callbackUrl = getSafeCallbackUrl(`${pathname}${nextUrl.search}`);
     const signInUrl = new URL(`/auth/signin`, request.url);
     signInUrl.searchParams.set("callbackUrl", callbackUrl);

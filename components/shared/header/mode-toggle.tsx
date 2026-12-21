@@ -5,11 +5,13 @@ import { useTheme } from 'next-themes';
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { buttonVariants } from '@/components/ui/button';
 import { MoonIcon, SunIcon, SunMoon } from 'lucide-react';
+import { useT } from '@/components/shared/locale-provider';
 
 // The current theme is only knowable after hydration (it depends on
 // `localStorage`/`prefers-color-scheme`), so the icon must render a
@@ -28,6 +30,7 @@ function useHasMounted() {
 
 export default function ModeToggle() {
   const { theme, setTheme } = useTheme();
+  const { t } = useT();
   const mounted = useHasMounted();
 
   const icon = !mounted ? (
@@ -43,27 +46,27 @@ export default function ModeToggle() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
-        aria-label="Choose color theme"
+        aria-label={t.chooseColorTheme}
         className={buttonVariants({
           variant: 'ghost',
           size: 'icon',
+          className: 'pointer-coarse:size-11',
         })}
       >
         {icon}
       </DropdownMenuTrigger>
 
-      <DropdownMenuContent>
-        <DropdownMenuItem onClick={() => setTheme('light')}>
-          Light
-        </DropdownMenuItem>
-
-        <DropdownMenuItem onClick={() => setTheme('dark')}>
-          Dark
-        </DropdownMenuItem>
-
-        <DropdownMenuItem onClick={() => setTheme('system')}>
-          System
-        </DropdownMenuItem>
+      <DropdownMenuContent align="end">
+        {/* Radio items expose the active choice to assistive tech and show a check mark.
+            Before hydration the stored theme is unknown, so nothing is pre-selected. */}
+        <DropdownMenuRadioGroup
+          value={mounted ? (theme ?? 'system') : ''}
+          onValueChange={(value) => setTheme(String(value))}
+        >
+          <DropdownMenuRadioItem value="light">{t.themeLight}</DropdownMenuRadioItem>
+          <DropdownMenuRadioItem value="dark">{t.themeDark}</DropdownMenuRadioItem>
+          <DropdownMenuRadioItem value="system">{t.themeSystem}</DropdownMenuRadioItem>
+        </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>
   );
